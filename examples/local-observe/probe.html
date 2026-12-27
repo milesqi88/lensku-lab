@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Lensku Lab Wave 1 Local Observe Probe</title>
+</head>
+<body>
+  <h1>Lensku Lab — Local Wave 1 Telemetry Probe</h1>
+  <pre id="out">running...</pre>
+  <script>
+  (async function runLenskuProbe() {
+    const out = {};
+
+    // 1. Deterministic clock & PRNG (Patch 0006)
+    out.dateNow = [Date.now(), Date.now()];
+    out.perfNow = [performance.now(), performance.now()];
+    out.rafTs = await new Promise((resolve) => requestAnimationFrame((ts) => resolve(ts)));
+    out.mathRandom = [Math.random(), Math.random()];
+    const randBuf = new Uint8Array(8);
+    crypto.getRandomValues(randBuf);
+    out.randHex = Array.from(randBuf).map((b) => b.toString(16).padStart(2, "0")).join("");
+    out.uuid = crypto.randomUUID();
+
+    // 2. WebIDL & V8 native host values / absent lookup / descriptor check (Patches 0002 & 0008)
+    out.ua = navigator.userAgent;
+    out.screenWidth = screen.width;
+    out.absentProbe = window._lensku_absent_probe === undefined;
+    const uaDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, "userAgent");
+    out.uaDescHasGet = Boolean(uaDesc && typeof uaDesc.get === "function");
+
+    // 3. Storage (Patch 0003)
+    localStorage.setItem("lensku_demo_key", "lensku_demo_value");
+    out.storageRead = localStorage.getItem("lensku_demo_key");
+
+    // 4. JSON & Codec (Patch 0007)
+    const serialized = JSON.stringify({ marker: "lensku-json-demo", uuid: out.uuid });
+    out.parsedMarker = JSON.parse(serialized).marker;
+    const encodedB64 = btoa("lensku-codec-demo");
+    out.decodedB64 = atob(encodedB64);
+    const encBytes = new TextEncoder().encode("lensku-text-codec");
+    out.decodedText = new TextDecoder().decode(encBytes);
+
+    // 5. SubtleCrypto (Patch 0005)
+    const digestBuf = await crypto.subtle.digest("SHA-256", encBytes);
+    out.sha256Prefix = Array.from(new Uint8Array(digestBuf)).slice(0, 8)
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+
+    // 6. IPC postMessage (Patch 0005)
+    window.postMessage("lensku-ipc-hello", "*");
+
+    // 7. Canvas readbacks (Patch 0005)
+    const cv = document.createElement("canvas");
+    cv.width = 16;
+    cv.height = 16;
+    const ctx = cv.getContext("2d");
+    ctx.fillStyle = "#224466";
+    ctx.fillRect(0, 0, 16, 16);
+    out.canvasDataUrlLen = cv.toDataURL("image/png").length;
+    out.canvasPixel0 = ctx.getImageData(0, 0, 4, 4).data[0];
+
+    // 8. Dynamic script eval / new Function / minimal Wasm (Patch 0004)
+    out.evalRes = eval("21 + 21");
+    const fn = new Function("a", "b", "return a * b;");
+    out.fnRes = fn(6, 7);
+    const minimalWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const wasmMod = await WebAssembly.compile(minimalWasm);
+    out.wasmCompiled = wasmMod instanceof WebAssembly.Module;
+
+    // 9. Network: fetch + sendBeacon + local WebSocket echo (Patches 0003 & 0007)
+    const fetchResp = await fetch("/api/echo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Lensku-Demo": "wave1" },
+      body: JSON.stringify({ hello: "lensku-fetch-body", uuid: out.uuid }),
+    });
+    out.fetchStatus = fetchResp.status;
+
+    out.beaconQueued = navigator.sendBeacon("/api/beacon", "lensku-beacon-payload");
+
+    const wsPort = new URLSearchParams(location.search).get("ws_port");
+    if (wsPort) {
+      out.wsEcho = await new Promise((resolve, reject) => {
+        const ws = new WebSocket("ws://127.0.0.1:" + wsPort + "/ws");
+        const timer = setTimeout(() => reject(new Error("ws timeout")), 4000);
+        ws.onopen = () => ws.send("lensku-ws-ping");
+        ws.onmessage = (ev) => {
+          clearTimeout(timer);
+          ws.close();
+          resolve(ev.data);
+        };
+        ws.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("ws error"));
+        };
+      });
+    }
+
+    // Report deterministic summary back to local test server
+    await fetch("/api/done", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(out),
+    });
+    document.getElementById("out").textContent = JSON.stringify(out, null, 2);
+    document.title = "LENSKU_PROBE_DONE";
+  })();
+  </script>
+</body>
+</html>

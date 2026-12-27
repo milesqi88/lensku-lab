@@ -1,0 +1,446 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3994,6 +3994,10 @@
+       "lensku-trace-crypto",
+       "lensku-trace-ipc",
+       "lensku-trace-readback",
++      // [lensku-lab patch 0006] Deterministic clock/PRNG replay and entropy telemetry (BSD)
++      "lensku-freeze-time",
++      "lensku-prng-seed",
++      "lensku-trace-entropy",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/v8/src/numbers/math-random.cc b/v8/src/numbers/math-random.cc
+--- a/v8/src/numbers/math-random.cc
++++ b/v8/src/numbers/math-random.cc
+@@ -10,6 +10,84 @@
+ #include "src/objects/contexts-inl.h"
+ #include "src/objects/fixed-array.h"
+ #include "src/objects/smi.h"
++
++// [lensku-lab patch 0006] --lensku-prng-seed=<seed> & --lensku-trace-entropy (GC-safe, Zygote-safe)
++#include <fcntl.h>
++#include <unistd.h>
++#include <chrono>
++#include <cstdio>
++#include <string>
++#include <string_view>
++
++namespace {
++
++struct LenskuPrngCfg {
++  pid_t pid = 0;
++  bool seeded = false;
++  uint64_t seed = 0;
++  bool trace_entropy = false;
++  int out_fd = -1;
++};
++
++LenskuPrngCfg& GetLenskuPrngCfg() {
++  static LenskuPrngCfg* cfg = new LenskuPrngCfg();
++  pid_t cur = ::getpid();
++  if (cfg->pid == cur) return *cfg;
++  cfg->pid = cur;
++  cfg->seeded = false;
++  cfg->seed = 0;
++  cfg->trace_entropy = false;
++  if (cfg->out_fd >= 0) {
++    ::close(cfg->out_fd);
++    cfg->out_fd = -1;
++  }
++  int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return *cfg;
++  std::string raw;
++  char buf[4096];
++  ssize_t n;
++  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
++    raw.append(buf, static_cast<size_t>(n));
++  }
++  ::close(fd);
++  constexpr std::string_view kSeedPref = "--lensku-prng-seed=";
++  constexpr std::string_view kEntPref = "--lensku-trace-entropy=";
++  constexpr std::string_view kOutPref = "--lensku-trace-out=";
++  const std::string seps("\0 ", 2);
++  size_t pos = 0;
++  std::string out_path;
++  while (pos < raw.size()) {
++    size_t end = raw.find_first_of(seps, pos);
++    if (end == std::string::npos) end = raw.size();
++    if (end > pos) {
++      std::string arg = raw.substr(pos, end - pos);
++      if (arg.rfind(kSeedPref.data(), 0, kSeedPref.size()) == 0) {
++        std::string s = arg.substr(kSeedPref.size());
++        if (!s.empty()) {
++          uint64_t h = 14695981039346656037ULL;
++          for (unsigned char c : s) {
++            h ^= c;
++            h *= 1099511628211ULL;
++          }
++          cfg->seed = h ? h : 0x9e3779b97f4a7c15ULL;
++          cfg->seeded = true;
++        }
++      } else if (arg == "--lensku-trace-entropy" ||
++                 arg.rfind(kEntPref.data(), 0, kEntPref.size()) == 0) {
++        cfg->trace_entropy = true;
++      } else if (arg.rfind(kOutPref.data(), 0, kOutPref.size()) == 0) {
++        out_path = arg.substr(kOutPref.size());
++      }
++    }
++    pos = end + 1;
++  }
++  if (cfg->trace_entropy && !out_path.empty()) {
++    cfg->out_fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++  }
++  return *cfg;
++}
++
++}  // namespace
+ 
+ namespace v8 {
+ namespace internal {
+@@ -43,9 +121,12 @@
+   // requested, use it to reset our state the first time a script asks for
+   // random numbers in this context. This ensures the script sees a consistent
+   // sequence.
++  auto& obs_prng = GetLenskuPrngCfg();
+   if (state.s0 == 0 && state.s1 == 0) {
+     uint64_t seed;
+-    if (v8_flags.random_seed != 0) {
++    if (V8_UNLIKELY(obs_prng.seeded)) {
++      seed = obs_prng.seed;
++    } else if (v8_flags.random_seed != 0) {
+       seed = v8_flags.random_seed;
+     } else {
+       isolate->random_number_generator()->NextBytes(&seed, sizeof(seed));
+@@ -66,6 +147,20 @@
+   }
+   pod->set(0, state);
+ 
++  if (V8_UNLIKELY(obs_prng.trace_entropy && obs_prng.out_fd >= 0)) {
++    int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                        std::chrono::system_clock::now().time_since_epoch())
++                        .count();
++    char num[64];
++    std::snprintf(num, sizeof(num), "%.17g", cache->get_scalar(kCacheSize - 1));
++    std::string line =
++        "{\"ts\":" + std::to_string(ts_ms) +
++        ",\"pid\":" + std::to_string(static_cast<int64_t>(::getpid())) +
++        ",\"probe\":\"entropy\",\"event\":\"Math.random.refill\",\"first\":" +
++        std::string(num) + ",\"seeded\":" + (obs_prng.seeded ? "true" : "false") +
++        "}\n";
++    [[maybe_unused]] ssize_t w = ::write(obs_prng.out_fd, line.data(), line.size());
++  }
+   Tagged<Smi> new_index = Smi::FromInt(kCacheSize);
+   native_context->set_math_random_index(new_index);
+   return new_index.ptr();
+diff --git a/v8/src/objects/js-objects.cc b/v8/src/objects/js-objects.cc
+--- a/v8/src/objects/js-objects.cc
++++ b/v8/src/objects/js-objects.cc
+@@ -95,6 +95,144 @@
+ #include "src/objects/js-segmenter.h"
+ #include "src/objects/js-segments.h"
+ #endif  // V8_INTL_SUPPORT
++
++// [lensku-lab patch 0006] --lensku-freeze-time=<ms[+step]> & --lensku-trace-entropy (Zygote-safe)
++#include <fcntl.h>
++#include <unistd.h>
++#include <atomic>
++#include <chrono>
++#include <cstdlib>
++#include <string>
++#include <string_view>
++#include "include/v8-debug.h"
++#include "include/v8-local-handle.h"
++#include "include/v8-primitive.h"
++
++namespace {
++
++struct LenskuDateCfg {
++  pid_t pid = 0;
++  bool freeze = false;
++  int64_t base_ms = 0;
++  int64_t step_ms = 0;
++  bool trace_entropy = false;
++  std::string entropy_filter;
++  int out_fd = -1;
++};
++
++LenskuDateCfg& GetLenskuDateCfg() {
++  static LenskuDateCfg* cfg = new LenskuDateCfg();
++  pid_t cur = ::getpid();
++  if (cfg->pid == cur) return *cfg;
++  cfg->pid = cur;
++  cfg->freeze = false;
++  cfg->base_ms = 0;
++  cfg->step_ms = 0;
++  cfg->trace_entropy = false;
++  cfg->entropy_filter.clear();
++  if (cfg->out_fd >= 0) {
++    ::close(cfg->out_fd);
++    cfg->out_fd = -1;
++  }
++  int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return *cfg;
++  std::string raw;
++  char buf[4096];
++  ssize_t n;
++  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
++    raw.append(buf, static_cast<size_t>(n));
++  }
++  ::close(fd);
++  constexpr std::string_view kFreezePref = "--lensku-freeze-time=";
++  constexpr std::string_view kEntPref = "--lensku-trace-entropy=";
++  constexpr std::string_view kOutPref = "--lensku-trace-out=";
++  const std::string seps("\0 ", 2);
++  size_t pos = 0;
++  std::string out_path;
++  while (pos < raw.size()) {
++    size_t end = raw.find_first_of(seps, pos);
++    if (end == std::string::npos) end = raw.size();
++    if (end > pos) {
++      std::string arg = raw.substr(pos, end - pos);
++      if (arg.rfind(kFreezePref.data(), 0, kFreezePref.size()) == 0) {
++        std::string v = arg.substr(kFreezePref.size());
++        size_t plus = v.find('+');
++        cfg->base_ms = std::strtoll(v.c_str(), nullptr, 10);
++        cfg->step_ms = (plus != std::string::npos)
++                           ? std::strtoll(v.c_str() + plus + 1, nullptr, 10)
++                           : 0;
++        cfg->freeze = (cfg->base_ms > 0);
++      } else if (arg == "--lensku-trace-entropy") {
++        cfg->trace_entropy = true;
++      } else if (arg.rfind(kEntPref.data(), 0, kEntPref.size()) == 0) {
++        cfg->trace_entropy = true;
++        cfg->entropy_filter = arg.substr(kEntPref.size());
++      } else if (arg.rfind(kOutPref.data(), 0, kOutPref.size()) == 0) {
++        out_path = arg.substr(kOutPref.size());
++      }
++    }
++    pos = end + 1;
++  }
++  if (cfg->trace_entropy && !out_path.empty()) {
++    cfg->out_fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++  }
++  return *cfg;
++}
++
++std::string LenskuDateEsc(const std::string& s, size_t max_len) {
++  std::string out;
++  size_t lim = s.size() > max_len ? max_len : s.size();
++  for (size_t i = 0; i < lim; ++i) {
++    unsigned char c = static_cast<unsigned char>(s[i]);
++    if (c == '"') out += "\\\"";
++    else if (c == '\\') out += "\\\\";
++    else if (c < 0x20) out += " ";
++    else out.push_back(static_cast<char>(c));
++  }
++  return out;
++}
++
++void LenskuLogDateNow(v8::internal::Isolate* i_isolate, int64_t val_ms, LenskuDateCfg& cfg) {
++  if (cfg.out_fd < 0) return;
++  v8::Isolate* ext_iso = reinterpret_cast<v8::Isolate*>(i_isolate);
++  if (!ext_iso || !ext_iso->InContext()) return;
++  v8::HandleScope hs(ext_iso);
++  v8::Local<v8::StackTrace> st =
++      v8::StackTrace::CurrentStackTrace(ext_iso, 8, v8::StackTrace::kDetailed);
++  if (st.IsEmpty() || st->GetFrameCount() == 0) return;
++  v8::Local<v8::StackFrame> f0 = st->GetFrame(ext_iso, 0);
++  v8::String::Utf8Value u0(ext_iso, f0->GetScriptNameOrSourceURL());
++  std::string url0 = *u0 ? *u0 : "";
++  if (!cfg.entropy_filter.empty() &&
++      url0.find(cfg.entropy_filter) == std::string::npos &&
++      std::string("Date.now").find(cfg.entropy_filter) == std::string::npos) {
++    return;
++  }
++  std::string stack_json = "[";
++  int cnt = st->GetFrameCount();
++  for (int i = 0; i < cnt; ++i) {
++    if (i > 0) stack_json += ",";
++    v8::Local<v8::StackFrame> fr = st->GetFrame(ext_iso, i);
++    v8::String::Utf8Value fn(ext_iso, fr->GetFunctionName());
++    v8::String::Utf8Value su(ext_iso, fr->GetScriptNameOrSourceURL());
++    stack_json += "{\"fn\":\"" + LenskuDateEsc(*fn ? *fn : "", 128) +
++                  "\",\"url\":\"" + LenskuDateEsc(*su ? *su : "", 512) +
++                  "\",\"line\":" + std::to_string(fr->GetLineNumber()) +
++                  ",\"col\":" + std::to_string(fr->GetColumn()) + "}";
++  }
++  stack_json += "]";
++  int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::system_clock::now().time_since_epoch())
++                      .count();
++  std::string line =
++      "{\"ts\":" + std::to_string(ts_ms) +
++      ",\"pid\":" + std::to_string(static_cast<int64_t>(::getpid())) +
++      ",\"probe\":\"entropy\",\"event\":\"Date.now\",\"value\":" +
++      std::to_string(val_ms) + ",\"stack\":" + stack_json + "}\n";
++  [[maybe_unused]] ssize_t w = ::write(cfg.out_fd, line.data(), line.size());
++}
++
++}  // namespace
+ 
+ namespace v8::internal {
+ 
+@@ -5853,7 +5991,19 @@
+   // the number in a Date object representing a particular instant in
+   // time is milliseconds. Therefore, we floor the result of getting
+   // the OS time.
+-  return V8::GetCurrentPlatform()->CurrentClockTimeMilliseconds();
++  auto& obs_cfg = GetLenskuDateCfg();
++  int64_t obs_now;
++  if (V8_UNLIKELY(obs_cfg.freeze)) {
++    static std::atomic<int64_t> obs_ticks{0};
++    int64_t idx = obs_ticks.fetch_add(1, std::memory_order_relaxed);
++    obs_now = obs_cfg.base_ms + idx * obs_cfg.step_ms;
++  } else {
++    obs_now = V8::GetCurrentPlatform()->CurrentClockTimeMilliseconds();
++  }
++  if (V8_UNLIKELY(obs_cfg.trace_entropy)) {
++    LenskuLogDateNow(isolate, obs_now, obs_cfg);
++  }
++  return obs_now;
+ }
+ 
+ // static
+diff --git a/third_party/blink/renderer/core/dom/scripted_animation_controller.cc b/third_party/blink/renderer/core/dom/scripted_animation_controller.cc
+--- a/third_party/blink/renderer/core/dom/scripted_animation_controller.cc
++++ b/third_party/blink/renderer/core/dom/scripted_animation_controller.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/dom/scripted_animation_controller.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+ #include "third_party/blink/renderer/core/css/media_query_list_listener.h"
+@@ -178,6 +179,13 @@
+   if (!GetExecutionContext())
+     return;
+ 
++  // [lensku-lab patch 0006] --lensku-freeze-time: deterministic rAF timestamp
++  if (LenskuFreezeTimeEnabled() && callback_collection_.HasFrameCallback())
++      [[unlikely]] {
++    double obs_t = LenskuNextFrozenPerfNow();
++    callback_collection_.ExecuteFrameCallbacks(obs_t, obs_t);
++    return;
++  }
+   callback_collection_.ExecuteFrameCallbacks(current_frame_time_ms_,
+                                              current_frame_legacy_time_ms_);
+ }
+diff --git a/third_party/blink/renderer/core/timing/performance.cc b/third_party/blink/renderer/core/timing/performance.cc
+--- a/third_party/blink/renderer/core/timing/performance.cc
++++ b/third_party/blink/renderer/core/timing/performance.cc
+@@ -30,6 +30,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/timing/performance.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -1269,7 +1270,22 @@
+ }
+ 
+ DOMHighResTimeStamp Performance::now() const {
+-  return MonotonicTimeToDOMHighResTimeStamp(base::TimeTicks::Now());
++  // [lensku-lab patch 0006] --lensku-freeze-time & --lensku-trace-entropy
++  DOMHighResTimeStamp obs_val = LenskuFreezeTimeEnabled()
++      ? LenskuNextFrozenPerfNow()
++      : MonotonicTimeToDOMHighResTimeStamp(base::TimeTicks::Now());
++  if (LenskuTraceEntropyEnabled()) [[unlikely]] {
++    if (LenskuTraceEntropyMatch("performance.now")) {
++      char buf[64];
++      std::snprintf(buf, sizeof(buf), "%.6f", obs_val);
++      if (LenskuTraceOutEnabled()) {
++        LenskuTraceWriteJsonl("entropy", "performance.now",
++                              std::string("\"value\":") + buf,
++                              /*include_stack=*/true, 8);
++      }
++    }
++  }
++  return obs_val;
+ }
+ 
+ // static
+diff --git a/third_party/blink/renderer/modules/crypto/crypto.cc b/third_party/blink/renderer/modules/crypto/crypto.cc
+--- a/third_party/blink/renderer/modules/crypto/crypto.cc
++++ b/third_party/blink/renderer/modules/crypto/crypto.cc
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/crypto/crypto.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "crypto/random.h"
+ #include "third_party/blink/renderer/core/dom/quota_exceeded_error.h"
+@@ -75,12 +76,66 @@
+                        array->byteLength()));
+     return NotShared<DOMArrayBufferView>(nullptr);
+   }
+-  crypto::RandBytes(array->ByteSpan());
++  // [lensku-lab patch 0006] --lensku-prng-seed & --lensku-trace-entropy
++  auto obs_span = array->ByteSpan();
++  if (LenskuPrngSeedEnabled()) [[unlikely]] {
++    LenskuFillDeterministicRandom(obs_span);
++  } else {
++    crypto::RandBytes(obs_span);
++  }
++  if (LenskuTraceEntropyEnabled()) [[unlikely]] {
++    if (LenskuTraceEntropyMatch("crypto.getRandomValues") ||
++        LenskuTraceEntropyMatch("getRandomValues")) {
++      std::vector<uint8_t> obs_copy(obs_span.begin(), obs_span.end());
++      std::string hex = LenskuTraceBytesHexPreview(obs_copy, 64);
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"bytes\":" + std::to_string(obs_copy.size()) +
++            ",\"hex\":\"" + hex +
++            "\",\"seeded\":" + (LenskuPrngSeedEnabled() ? "true" : "false");
++        LenskuTraceWriteJsonl("entropy", "crypto.getRandomValues", fields,
++                              /*include_stack=*/true, 12);
++      }
++    }
++  }
+   return array;
+ }
+ 
+ String Crypto::randomUUID() {
+-  return CreateCanonicalUuidString();
++  // [lensku-lab patch 0006] --lensku-prng-seed & --lensku-trace-entropy: deterministic RFC4122 v4 UUID
++  String obs_uuid;
++  if (LenskuPrngSeedEnabled()) [[unlikely]] {
++    std::array<uint8_t, 16> raw{};
++    LenskuFillDeterministicRandom(raw);
++    raw[6] = static_cast<uint8_t>((raw[6] & 0x0f) | 0x40);
++    raw[8] = static_cast<uint8_t>((raw[8] & 0x3f) | 0x80);
++    static constexpr char kHex[] = "0123456789abcdef";
++    std::string out;
++    out.reserve(36);
++    for (size_t i = 0; i < 16; ++i) {
++      if (i == 4 || i == 6 || i == 8 || i == 10) {
++        out.push_back('-');
++      }
++      out.push_back(kHex[(raw[i] >> 4) & 0x0f]);
++      out.push_back(kHex[raw[i] & 0x0f]);
++    }
++    obs_uuid = String::FromUtf8(std::string_view(out));
++  } else {
++    obs_uuid = CreateCanonicalUuidString();
++  }
++  if (LenskuTraceEntropyEnabled()) [[unlikely]] {
++    if (LenskuTraceEntropyMatch("crypto.randomUUID") ||
++        LenskuTraceEntropyMatch("randomUUID")) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"value\":\"" + LenskuTraceJsonEscape(obs_uuid.Utf8(), 64) +
++            "\",\"seeded\":" + (LenskuPrngSeedEnabled() ? "true" : "false");
++        LenskuTraceWriteJsonl("entropy", "crypto.randomUUID", fields,
++                              /*include_stack=*/true, 12);
++      }
++    }
++  }
++  return obs_uuid;
+ }
+ 
+ SubtleCrypto* Crypto::subtle() {

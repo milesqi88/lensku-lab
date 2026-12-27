@@ -1,0 +1,27 @@
+[project]
+name = "lensku-lab"
+version = "0.1.0"
+description = "Lensku Lab (Wave 1) — Source-available Chromium 149 runtime observability, Web API telemetry, and deterministic replay suite"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+authors = [{ name = "MilesQi", email = "hi@milesqi.com" }]
+
+# Wave 1 requires ZERO third-party Python dependencies (100% Python stdlib).
+dependencies = []
+
+[project.scripts]
+lensku-lab = "lensku_lab:main"
+
+[project.urls]
+Homepage = "https://lensku.com/lab/"
+Repository = "https://github.com/milesqi88/lensku-lab"
+License = "https://lensku.com/license/"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["lensku_lab"]
+packages = ["src"]

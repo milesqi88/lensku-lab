@@ -1,0 +1,355 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3998,6 +3998,9 @@
+       "lensku-freeze-time",
+       "lensku-prng-seed",
+       "lensku-trace-entropy",
++      // [lensku-lab patch 0007] JSON, Base64/TextEncoder/TextDecoder, and sendBeacon telemetry
++      "lensku-trace-json",
++      "lensku-trace-codec",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/v8/src/builtins/builtins-json.cc b/v8/src/builtins/builtins-json.cc
+--- a/v8/src/builtins/builtins-json.cc
++++ b/v8/src/builtins/builtins-json.cc
+@@ -10,6 +10,141 @@
+ #include "src/objects/js-raw-json.h"
+ #include "src/objects/objects-inl.h"
+ 
++// [lensku-lab patch 0007] --lensku-trace-json[=<substr>]: V8 JSON.stringify / JSON.parse telemetry
++#include <fcntl.h>
++#include <unistd.h>
++#include <chrono>
++#include <cstdio>
++#include <string>
++#include <string_view>
++#include "include/v8-debug.h"
++#include "include/v8-local-handle.h"
++#include "include/v8-primitive.h"
++
++namespace {
++
++struct LenskuJsonCfg {
++  pid_t pid = 0;
++  bool enabled = false;
++  std::string filter;
++  int out_fd = -1;
++};
++
++LenskuJsonCfg& GetLenskuJsonCfg() {
++  static LenskuJsonCfg* cfg = new LenskuJsonCfg();
++  pid_t cur = ::getpid();
++  if (cfg->pid == cur) return *cfg;
++  cfg->pid = cur;
++  cfg->enabled = false;
++  cfg->filter.clear();
++  if (cfg->out_fd >= 0) {
++    ::close(cfg->out_fd);
++    cfg->out_fd = -1;
++  }
++  int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return *cfg;
++  std::string raw;
++  char buf[4096];
++  ssize_t n;
++  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
++    raw.append(buf, static_cast<size_t>(n));
++  }
++  ::close(fd);
++  constexpr std::string_view kJsonPref = "--lensku-trace-json=";
++  constexpr std::string_view kOutPref = "--lensku-trace-out=";
++  const std::string seps("\0 ", 2);
++  size_t pos = 0;
++  std::string out_path;
++  while (pos < raw.size()) {
++    size_t end = raw.find_first_of(seps, pos);
++    if (end == std::string::npos) end = raw.size();
++    if (end > pos) {
++      std::string arg = raw.substr(pos, end - pos);
++      if (arg == "--lensku-trace-json") {
++        cfg->enabled = true;
++      } else if (arg.rfind(kJsonPref.data(), 0, kJsonPref.size()) == 0) {
++        cfg->enabled = true;
++        cfg->filter = arg.substr(kJsonPref.size());
++      } else if (arg.rfind(kOutPref.data(), 0, kOutPref.size()) == 0) {
++        out_path = arg.substr(kOutPref.size());
++      }
++    }
++    pos = end + 1;
++  }
++  if (cfg->enabled && !out_path.empty()) {
++    cfg->out_fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++  }
++  return *cfg;
++}
++
++std::string LenskuJsonEsc(const std::string& s, size_t max_len) {
++  std::string out;
++  size_t lim = s.size() > max_len ? max_len : s.size();
++  out.reserve(lim + 16);
++  for (size_t i = 0; i < lim; ++i) {
++    unsigned char c = static_cast<unsigned char>(s[i]);
++    if (c == '"') out += "\\\"";
++    else if (c == '\\') out += "\\\\";
++    else if (c == '\n') out += "\\n";
++    else if (c == '\r') out += "\\r";
++    else if (c == '\t') out += "\\t";
++    else if (c < 0x20) {
++      char tmp[8];
++      std::snprintf(tmp, sizeof(tmp), "\\u%04x", static_cast<unsigned>(c));
++      out += tmp;
++    } else {
++      out.push_back(static_cast<char>(c));
++    }
++  }
++  if (s.size() > max_len) out += "...[truncated]";
++  return out;
++}
++
++void LenskuLogJsonEvent(v8::internal::Isolate* i_isolate,
++                        const char* ev,
++                        const std::string& text,
++                        LenskuJsonCfg& cfg) {
++  if (cfg.out_fd < 0) return;
++  if (!cfg.filter.empty() && text.find(cfg.filter) == std::string::npos) {
++    return;
++  }
++  std::string stack_json = "[]";
++  v8::Isolate* ext_iso = reinterpret_cast<v8::Isolate*>(i_isolate);
++  if (ext_iso && ext_iso->InContext()) {
++    v8::HandleScope hs(ext_iso);
++    v8::Local<v8::StackTrace> st =
++        v8::StackTrace::CurrentStackTrace(ext_iso, 16, v8::StackTrace::kDetailed);
++    if (!st.IsEmpty()) {
++      stack_json = "[";
++      int cnt = st->GetFrameCount();
++      for (int i = 0; i < cnt; ++i) {
++        if (i > 0) stack_json += ",";
++        v8::Local<v8::StackFrame> fr = st->GetFrame(ext_iso, i);
++        v8::String::Utf8Value fn(ext_iso, fr->GetFunctionName());
++        v8::String::Utf8Value su(ext_iso, fr->GetScriptNameOrSourceURL());
++        stack_json += "{\"fn\":\"" + LenskuJsonEsc(*fn ? *fn : "", 128) +
++                      "\",\"url\":\"" + LenskuJsonEsc(*su ? *su : "", 512) +
++                      "\",\"line\":" + std::to_string(fr->GetLineNumber()) +
++                      ",\"col\":" + std::to_string(fr->GetColumn()) + "}";
++      }
++      stack_json += "]";
++    }
++  }
++  int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                      std::chrono::system_clock::now().time_since_epoch())
++                      .count();
++  std::string line =
++      "{\"ts\":" + std::to_string(ts_ms) +
++      ",\"pid\":" + std::to_string(static_cast<int64_t>(::getpid())) +
++      ",\"probe\":\"json\",\"event\":\"" + std::string(ev) +
++      "\",\"bytes\":" + std::to_string(text.size()) +
++      ",\"text\":\"" + LenskuJsonEsc(text, 1024) +
++      "\",\"stack\":" + stack_json + "}\n";
++  [[maybe_unused]] ssize_t w = ::write(cfg.out_fd, line.data(), line.size());
++}
++
++}  // namespace
++
+ namespace v8 {
+ namespace internal {
+ 
+@@ -22,6 +157,9 @@
+   ASSIGN_RETURN_FAILURE_ON_EXCEPTION(isolate, string,
+                                      Object::ToString(isolate, source));
+   string = String::Flatten(isolate, string);
++  if (V8_UNLIKELY(GetLenskuJsonCfg().enabled)) {
++    LenskuLogJsonEvent(isolate, "JSON.parse", string->ToStdString(), GetLenskuJsonCfg());
++  }
+   RETURN_RESULT_OR_FAILURE(
+       isolate,
+       String::IsOneByteRepresentationUnderneath(*string)
+@@ -36,8 +174,14 @@
+   Handle<JSAny> object = Cast<JSAny>(args.atOrUndefined(isolate, 1));
+   Handle<JSAny> replacer = Cast<JSAny>(args.atOrUndefined(isolate, 2));
+   Handle<Object> indent = args.atOrUndefined(isolate, 3);
+-  RETURN_RESULT_OR_FAILURE(isolate,
+-                           JsonStringify(isolate, object, replacer, indent));
++  DirectHandle<Object> obs_res;
++  ASSIGN_RETURN_FAILURE_ON_EXCEPTION(
++      isolate, obs_res, JsonStringify(isolate, object, replacer, indent));
++  if (V8_UNLIKELY(GetLenskuJsonCfg().enabled && IsString(*obs_res))) {
++    LenskuLogJsonEvent(isolate, "JSON.stringify",
++                       Cast<String>(*obs_res)->ToStdString(), GetLenskuJsonCfg());
++  }
++  return *obs_res;
+ }
+ 
+ // https://tc39.es/proposal-json-parse-with-source/#sec-json.rawjson
+diff --git a/third_party/blink/renderer/core/frame/universal_global_scope.cc b/third_party/blink/renderer/core/frame/universal_global_scope.cc
+--- a/third_party/blink/renderer/core/frame/universal_global_scope.cc
++++ b/third_party/blink/renderer/core/frame/universal_global_scope.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/universal_global_scope.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "base/containers/span.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_value.h"
+@@ -34,7 +35,22 @@
+     return String();
+   }
+ 
+-  return Base64Encode(base::as_byte_span(string_to_encode.Latin1()));
++  String obs_out = Base64Encode(base::as_byte_span(string_to_encode.Latin1()));
++  // [lensku-lab patch 0007] --lensku-trace-codec: observe btoa
++  if (LenskuTraceCodecEnabled()) [[unlikely]] {
++    std::string obs_in = string_to_encode.Utf8();
++    std::string obs_b64 = obs_out.Utf8();
++    if (LenskuTraceCodecMatch("btoa") || LenskuTraceCodecMatch(obs_in) ||
++        LenskuTraceCodecMatch(obs_b64)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"input\":\"" + LenskuTraceJsonEscape(obs_in, 1024) +
++            "\",\"output\":\"" + LenskuTraceJsonEscape(obs_b64, 1024) + "\"";
++        LenskuTraceWriteJsonl("codec", "btoa", fields, /*include_stack=*/true, 16);
++      }
++    }
++  }
++  return obs_out;
+ }
+ 
+ String UniversalGlobalScope::atob(const String& encoded_string,
+@@ -58,7 +74,22 @@
+     return String();
+   }
+ 
+-  return String(out);
++  String obs_out(out);
++  // [lensku-lab patch 0007] --lensku-trace-codec: observe atob
++  if (LenskuTraceCodecEnabled()) [[unlikely]] {
++    std::string obs_in = encoded_string.Utf8();
++    std::string obs_dec = obs_out.Utf8();
++    if (LenskuTraceCodecMatch("atob") || LenskuTraceCodecMatch(obs_in) ||
++        LenskuTraceCodecMatch(obs_dec)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"input\":\"" + LenskuTraceJsonEscape(obs_in, 1024) +
++            "\",\"output\":\"" + LenskuTraceJsonEscape(obs_dec, 1024) + "\"";
++        LenskuTraceWriteJsonl("codec", "atob", fields, /*include_stack=*/true, 16);
++      }
++    }
++  }
++  return obs_out;
+ }
+ 
+ void UniversalGlobalScope::queueMicrotask(V8VoidFunction* callback) {
+diff --git a/third_party/blink/renderer/modules/beacon/navigator_beacon.cc b/third_party/blink/renderer/modules/beacon/navigator_beacon.cc
+--- a/third_party/blink/renderer/modules/beacon/navigator_beacon.cc
++++ b/third_party/blink/renderer/modules/beacon/navigator_beacon.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/beacon/navigator_beacon.h"
++#include "third_party/blink/renderer/core/url/url_search_params.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_arraybuffer_arraybufferview_blob_formdata_readablestream_urlsearchparams_usvstring.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+@@ -81,6 +83,37 @@
+     return false;
+   }
+ 
++  // [lensku-lab patch 0007] --lensku-trace-net: observe navigator.sendBeacon
++  if (LenskuTraceNetEnabled()) [[unlikely]] {
++    std::string obs_url = url.GetString().Utf8();
++    std::string obs_body;
++    if (data) {
++      using CT = V8UnionReadableStreamOrXMLHttpRequestBodyInit::ContentType;
++      if (data->GetContentType() == CT::kUSVString) {
++        obs_body = data->GetAsUSVString().Utf8();
++      } else if (data->GetContentType() == CT::kURLSearchParams) {
++        obs_body = data->GetAsURLSearchParams()->toString().Utf8();
++      } else if (data->GetContentType() == CT::kArrayBufferView) {
++        obs_body = "[ArrayBufferView byteLength=" +
++                   std::to_string(data->GetAsArrayBufferView()->byteLength()) + "]";
++      } else if (data->GetContentType() == CT::kArrayBuffer) {
++        obs_body = "[ArrayBuffer byteLength=" +
++                   std::to_string(data->GetAsArrayBuffer()->ByteLength()) + "]";
++      } else {
++        obs_body = "[Blob/FormData/Stream]";
++      }
++    }
++    if (LenskuTraceNetMatch(obs_url) || LenskuTraceNetMatch(obs_body) ||
++        LenskuTraceNetMatch("sendBeacon")) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"method\":\"POST\",\"url\":\"" + LenskuTraceJsonEscape(obs_url, 2048) +
++            "\",\"body\":\"" + LenskuTraceJsonEscape(obs_body, 1024) + "\"";
++        LenskuTraceWriteJsonl("net", "navigator.sendBeacon", fields,
++                              /*include_stack=*/true, 16);
++      }
++    }
++  }
+   bool allowed;
+   LocalFrame* frame = GetSupplementable()->DomWindow()->GetFrame();
+   if (data) {
+diff --git a/third_party/blink/renderer/modules/encoding/text_decoder.cc b/third_party/blink/renderer/modules/encoding/text_decoder.cc
+--- a/third_party/blink/renderer/modules/encoding/text_decoder.cc
++++ b/third_party/blink/renderer/modules/encoding/text_decoder.cc
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/encoding/text_decoder.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_arraybuffer_arraybufferview.h"
+ #include "third_party/blink/renderer/core/typed_arrays/dom_array_buffer.h"
+@@ -138,6 +139,19 @@
+     }
+   }
+ 
++  // [lensku-lab patch 0007] --lensku-trace-codec: observe TextDecoder.decode
++  if (LenskuTraceCodecEnabled()) [[unlikely]] {
++    std::string obs_out = s.Utf8();
++    if (LenskuTraceCodecMatch("TextDecoder") || LenskuTraceCodecMatch(obs_out)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"bytes\":" + std::to_string(input.size()) +
++            ",\"output\":\"" + LenskuTraceJsonEscape(obs_out, 1024) + "\"";
++        LenskuTraceWriteJsonl("codec", "TextDecoder.decode", fields,
++                              /*include_stack=*/true, 16);
++      }
++    }
++  }
+   return s;
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/encoding/text_encoder.cc b/third_party/blink/renderer/modules/encoding/text_encoder.cc
+--- a/third_party/blink/renderer/modules/encoding/text_encoder.cc
++++ b/third_party/blink/renderer/modules/encoding/text_encoder.cc
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/encoding/text_encoder.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "base/feature_list.h"
+ #include "third_party/blink/renderer/bindings/modules/v8/v8_text_encoder_encode_into_result.h"
+@@ -74,6 +75,18 @@
+   std::string result = VisitCharacters(input, [this](auto chars) {
+     return codec_->Encode(chars, UnencodableHandling::kNone);
+   });
++  // [lensku-lab patch 0007] --lensku-trace-codec: observe TextEncoder.encode
++  if (LenskuTraceCodecEnabled()) [[unlikely]] {
++    if (LenskuTraceCodecMatch("TextEncoder") || LenskuTraceCodecMatch(result)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"bytes\":" + std::to_string(result.size()) +
++            ",\"input\":\"" + LenskuTraceJsonEscape(result, 1024) + "\"";
++        LenskuTraceWriteJsonl("codec", "TextEncoder.encode", fields,
++                              /*include_stack=*/true, 16);
++      }
++    }
++  }
+   if (base::FeatureList::IsEnabled(kThrowExceptionWhenTextEncodeOOM)) {
+     NotShared<DOMUint8Array> result_array(
+         DOMUint8Array::CreateOrNull(base::as_byte_span(result)));

@@ -1,0 +1,245 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3985,6 +3985,9 @@
+       // [lensku-lab patch 0002] WebIDL API access telemetry
+       "lensku-trace-env",
+       "lensku-trace-env-stream",
++      // [lensku-lab patch 0003] Fetch, WebSocket and Storage telemetry (BSD)
++      "lensku-trace-net",
++      "lensku-trace-storage",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/third_party/blink/renderer/core/fetch/global_fetch.cc b/third_party/blink/renderer/core/fetch/global_fetch.cc
+--- a/third_party/blink/renderer/core/fetch/global_fetch.cc
++++ b/third_party/blink/renderer/core/fetch/global_fetch.cc
+@@ -3,6 +3,11 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/fetch/global_fetch.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/core/fetch/fetch_header_list.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
++#include "v8/include/v8-array-buffer.h"
++#include "v8/include/v8-primitive.h"
+ 
+ #include "base/feature_list.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -89,6 +94,72 @@
+       r->PassRequestData(script_state, exception_state);
+   MeasureFetchProperties(execution_context, request_data);
+ 
++  // [lensku-lab patch 0003] --lensku-trace-net: observe fetch() calls
++  if (LenskuTraceNetEnabled() && request_data) [[unlikely]] {
++    const std::string obs_url = request_data->Url().GetString().Utf8();
++    const std::string obs_method = request_data->Method().GetString().Utf8();
++    std::string obs_headers_json = "{";
++    std::string obs_headers_flat;
++    if (auto* hl = request_data->HeaderList()) {
++      bool first = true;
++      for (const auto& kv : hl->List()) {
++        std::string k = kv.first.Utf8();
++        std::string v = kv.second.Utf8();
++        obs_headers_flat += k + ":" + v + "\n";
++        if (!first) {
++          obs_headers_json += ",";
++        }
++        first = false;
++        obs_headers_json += "\"" + LenskuTraceJsonEscape(k, 128) + "\":\"" +
++                            LenskuTraceJsonEscape(v, 512) + "\"";
++      }
++    }
++    obs_headers_json += "}";
++    std::string obs_body;
++    if (init && init->hasBody()) {
++      v8::Isolate* obs_iso = script_state->GetIsolate();
++      v8::Local<v8::Value> obs_bv = init->body().V8Value();
++      if (!obs_bv.IsEmpty()) {
++        if (obs_bv->IsString()) {
++          v8::String::Utf8Value obs_utf8(obs_iso, obs_bv);
++          if (*obs_utf8) {
++            obs_body.assign(*obs_utf8, static_cast<size_t>(obs_utf8.length()));
++          }
++        } else if (obs_bv->IsArrayBufferView()) {
++          auto view = obs_bv.As<v8::ArrayBufferView>();
++          obs_body = "[ArrayBufferView byteLength=" +
++                     std::to_string(view->ByteLength()) + "]";
++        } else if (obs_bv->IsArrayBuffer()) {
++          auto ab = obs_bv.As<v8::ArrayBuffer>();
++          obs_body = "[ArrayBuffer byteLength=" +
++                     std::to_string(ab->ByteLength()) + "]";
++        }
++      }
++    }
++    if (LenskuTraceNetMatch(obs_url) || LenskuTraceNetMatch(obs_headers_flat) ||
++        LenskuTraceNetMatch(obs_body)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"method\":\"" + LenskuTraceJsonEscape(obs_method, 32) +
++            "\",\"url\":\"" + LenskuTraceJsonEscape(obs_url, 2048) +
++            "\",\"headers\":" + obs_headers_json;
++        if (!obs_body.empty()) {
++          fields += ",\"body\":\"" + LenskuTraceJsonEscape(obs_body, 1024) + "\"";
++        }
++        LenskuTraceWriteJsonl("net", "fetch", fields, /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-net] fetch ===\n"
++                   << obs_method << " " << obs_url << "\nheaders: "
++                   << obs_headers_json
++                   << (obs_body.empty() ? "" : ("\nbody: " + obs_body.substr(0, 512)))
++                   << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-net] end ===";
++      }
++    }
++  }
++
+   // Even if this was checked at the beginning of the function, it might
+   // have been set to nullptr during Request::Create.
+   if (!fetch_manager_->GetExecutionContext()) {
+diff --git a/third_party/blink/renderer/modules/storage/storage_area.cc b/third_party/blink/renderer/modules/storage/storage_area.cc
+--- a/third_party/blink/renderer/modules/storage/storage_area.cc
++++ b/third_party/blink/renderer/modules/storage/storage_area.cc
+@@ -24,6 +24,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/storage/storage_area.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "base/feature_list.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -117,7 +119,34 @@
+     exception_state.ThrowSecurityError(StorageArea::kAccessDeniedMessage);
+     return String();
+   }
+-  return cached_area_->GetItem(key);
++  String obs_ret = cached_area_->GetItem(key);
++  // [lensku-lab patch 0003] --lensku-trace-storage: observe Storage.getItem
++  if (LenskuTraceStorageEnabled()) [[unlikely]] {
++    const std::string obs_key = key.Utf8();
++    const std::string obs_val = obs_ret.IsNull() ? "" : obs_ret.Utf8();
++    if (LenskuTraceStorageMatch(obs_key) || LenskuTraceStorageMatch(obs_val)) {
++      const char* area = storage_type_ == StorageType::kLocalStorage
++                             ? "localStorage"
++                             : "sessionStorage";
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            std::string("\"area\":\"") + area +
++            "\",\"key\":\"" + LenskuTraceJsonEscape(obs_key, 256) +
++            "\",\"value\":\"" + LenskuTraceJsonEscape(obs_val, 1024) + "\"";
++        LenskuTraceWriteJsonl("storage", "getItem", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-storage] " << area
++                   << ".getItem ===\n"
++                   << obs_key << " => " << obs_val.substr(0, 256)
++                   << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-storage] end ===";
++      }
++    }
++  }
++  return obs_ret;
+ }
+ 
+ NamedPropertySetterResult StorageArea::setItem(
+@@ -133,6 +162,32 @@
+         exception_state,
+         StrCat({"Setting the value of '", key, "' exceeded the quota."}));
+     return NamedPropertySetterResult::kIntercepted;
++  }
++  // [lensku-lab patch 0003] --lensku-trace-storage: observe Storage.setItem
++  if (LenskuTraceStorageEnabled()) [[unlikely]] {
++    const std::string obs_key = key.Utf8();
++    const std::string obs_val = value.Utf8();
++    if (LenskuTraceStorageMatch(obs_key) || LenskuTraceStorageMatch(obs_val)) {
++      const char* area = storage_type_ == StorageType::kLocalStorage
++                             ? "localStorage"
++                             : "sessionStorage";
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            std::string("\"area\":\"") + area +
++            "\",\"key\":\"" + LenskuTraceJsonEscape(obs_key, 256) +
++            "\",\"value\":\"" + LenskuTraceJsonEscape(obs_val, 1024) + "\"";
++        LenskuTraceWriteJsonl("storage", "setItem", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-storage] " << area
++                   << ".setItem ===\n"
++                   << obs_key << " = " << obs_val.substr(0, 256)
++                   << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-storage] end ===";
++      }
++    }
+   }
+   return NamedPropertySetterResult::kIntercepted;
+ }
+diff --git a/third_party/blink/renderer/modules/websockets/dom_websocket.cc b/third_party/blink/renderer/modules/websockets/dom_websocket.cc
+--- a/third_party/blink/renderer/modules/websockets/dom_websocket.cc
++++ b/third_party/blink/renderer/modules/websockets/dom_websocket.cc
+@@ -29,6 +29,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/websockets/dom_websocket.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <optional>
+ #include <string>
+@@ -337,6 +339,29 @@
+     return;
+   }
+ 
++  // [lensku-lab patch 0003] --lensku-trace-net: observe WebSocket.send(text)
++  if (LenskuTraceNetEnabled()) [[unlikely]] {
++    const std::string obs_url = url().GetString().Utf8();
++    if (LenskuTraceNetMatch(obs_url) || LenskuTraceNetMatch(encoded_message)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"url\":\"" + LenskuTraceJsonEscape(obs_url, 2048) +
++            "\",\"type\":\"text\",\"length\":" +
++            std::to_string(encoded_message.length()) +
++            ",\"data\":\"" + LenskuTraceJsonEscape(encoded_message, 1024) + "\"";
++        LenskuTraceWriteJsonl("net", "ws.send", fields, /*include_stack=*/true,
++                              16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-net] ws.send ===\nurl: " << obs_url
++                   << "\ndata: " << encoded_message.substr(0, 512)
++                   << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-net] end ===";
++      }
++    }
++  }
++
+   DCHECK(channel_);
+   buffered_amount_ += encoded_message.length();
+   channel_->Send(encoded_message, /*watcher=*/nullptr);
+@@ -530,6 +555,20 @@
+     return;
+ 
+   DCHECK(origin_);
++  // [lensku-lab patch 0003] --lensku-trace-net: observe inbound WebSocket text message
++  if (LenskuTraceNetEnabled()) [[unlikely]] {
++    const std::string obs_url = url().GetString().Utf8();
++    const std::string obs_msg = msg.Utf8();
++    if (LenskuTraceNetMatch(obs_url) || LenskuTraceNetMatch(obs_msg)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"url\":\"" + LenskuTraceJsonEscape(obs_url, 2048) +
++            "\",\"type\":\"text\",\"length\":" + std::to_string(obs_msg.size()) +
++            ",\"data\":\"" + LenskuTraceJsonEscape(obs_msg, 1024) + "\"";
++        LenskuTraceWriteJsonl("net", "ws.recv", fields, /*include_stack=*/false);
++      }
++    }
++  }
+   event_queue_->Dispatch(MessageEvent::Create(msg, origin_));
+   NotifyWebSocketActivity();
+ }

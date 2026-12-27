@@ -1,0 +1,237 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3982,6 +3982,9 @@
+       // [lensku-lab patch 0001] Core JSONL output and control file switches
+       "lensku-trace-out",
+       "lensku-trace-ctrl",
++      // [lensku-lab patch 0002] WebIDL API access telemetry
++      "lensku-trace-env",
++      "lensku-trace-env-stream",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/third_party/blink/renderer/bindings/scripts/bind_gen/interface.py b/third_party/blink/renderer/bindings/scripts/bind_gen/interface.py
+--- a/third_party/blink/renderer/bindings/scripts/bind_gen/interface.py
++++ b/third_party/blink/renderer/bindings/scripts/bind_gen/interface.py
+@@ -1045,6 +1045,31 @@
+         CodeGenAccumulator.require_include_headers([
+             "third_party/blink/renderer/platform/bindings/v8_dom_activity_logger.h",
+             "third_party/blink/renderer/platform/bindings/v8_per_context_data.h",
++        ]))
++    return node
++
++
++def make_lensku_trace_env(cg_context):
++    # [lensku-lab patch 0002] WebIDL getter/setter/method access telemetry.
++    assert isinstance(cg_context, CodeGenContext)
++    if cg_context.attribute_get:
++        access = "get"
++    elif cg_context.attribute_set:
++        access = "set"
++    elif cg_context.operation_group:
++        access = "call"
++    else:
++        return None
++    _2 = cg_context.class_like.identifier
++    _3 = cg_context.property_.identifier
++    pattern = ("// [lensku-trace-env]\n"
++               "if (blink::LenskuTraceEnvEnabled()) [[unlikely]] {{\n"
++               "  blink::LenskuTraceEnvRecord(\"{_1}\", \"{_2}\", \"{_3}\");\n"
++               "}}")
++    node = TextNode(_format(pattern, _1=_2, _2=_3, _3=access))
++    node.accumulate(
++        CodeGenAccumulator.require_include_headers([
++            "third_party/blink/renderer/platform/bindings/lensku_trace_env.h",
+         ]))
+     return node
+ 
+@@ -1871,6 +1896,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+         make_return_value_cache_return_early(cg_context),
+         EmptyNode(),
+@@ -2004,6 +2030,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+     ])
+ 
+@@ -2200,6 +2227,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+         make_check_argument_length(cg_context),
+         EmptyNode(),
+@@ -2278,6 +2306,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+         TextNode(v8_set_return_value),
+     ])
+@@ -2299,6 +2328,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+     ])
+ 
+@@ -2584,6 +2614,7 @@
+         make_report_deprecate_as(cg_context),
+         make_report_measure_as(cg_context),
+         make_log_activity(cg_context),
++        make_lensku_trace_env(cg_context),
+         EmptyNode(),
+         make_check_argument_length(cg_context),
+         EmptyNode(),
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -514,6 +514,8 @@
+     "bindings/script_wrappable.h",
+     "bindings/lensku_trace_common.cc",
+     "bindings/lensku_trace_common.h",
++    "bindings/lensku_trace_env.cc",
++    "bindings/lensku_trace_env.h",
+     "bindings/source_location.cc",
+     "bindings/source_location.h",
+     "bindings/source_location_copier.h",
+diff --git a/third_party/blink/renderer/platform/bindings/lensku_trace_env.h b/third_party/blink/renderer/platform/bindings/lensku_trace_env.h
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/platform/bindings/lensku_trace_env.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// [lensku-lab patch 0002] Engine-level WebIDL API access telemetry.
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_LENSKU_TRACE_ENV_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_LENSKU_TRACE_ENV_H_
++
++#include "third_party/blink/renderer/platform/platform_export.h"
++
++namespace blink {
++
++// [lensku-lab patch 0002] Records WebIDL getter/setter/method invocations
++// when --lensku-trace-env[=<caller-substr>] is passed. Inert when unset.
++PLATFORM_EXPORT bool LenskuTraceEnvEnabled();
++PLATFORM_EXPORT void LenskuTraceEnvRecord(const char* interface_name,
++                                          const char* member_name,
++                                          const char* access);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_BINDINGS_LENSKU_TRACE_ENV_H_
+diff --git a/third_party/blink/renderer/platform/bindings/lensku_trace_env.cc b/third_party/blink/renderer/platform/bindings/lensku_trace_env.cc
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/platform/bindings/lensku_trace_env.cc
+@@ -0,0 +1,98 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// [lensku-lab patch 0002] Engine-level WebIDL API access telemetry.
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_env.h"
++
++#include <cstdint>
++#include <set>
++#include <string>
++
++#include "base/command_line.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
++
++namespace blink {
++
++namespace {
++constexpr char kLenskuTraceEnvSwitch[] = "lensku-trace-env";
++constexpr char kLenskuTraceEnvStreamSwitch[] = "lensku-trace-env-stream";
++}  // namespace
++
++bool LenskuTraceEnvEnabled() {
++  static const bool enabled =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(kLenskuTraceEnvSwitch);
++  return enabled;
++}
++
++void LenskuTraceEnvRecord(const char* interface_name,
++                          const char* member_name,
++                          const char* access) {
++  static const base::NoDestructor<std::string> filter(
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          kLenskuTraceEnvSwitch));
++  static const bool stream_mode =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          kLenskuTraceEnvStreamSwitch);
++
++  auto frames = LenskuTraceCaptureStack(1);
++  if (frames.empty() || frames[0].url.empty()) {
++    return;
++  }
++  const std::string& url = frames[0].url;
++  if (!filter->empty() && url.find(*filter) == std::string::npos) {
++    return;
++  }
++  const int line = frames[0].line;
++  const int col = frames[0].col;
++  const std::string& fn = frames[0].fn;
++
++  if (!stream_mode) {
++    std::string key =
++        url + "|" + interface_name + "." + member_name + "|" + access;
++    const uint64_t epoch = LenskuTraceCtrlEpoch();
++    static base::NoDestructor<base::Lock> lock;
++    static uint64_t last_epoch = 0;
++    static base::NoDestructor<std::set<std::string>> seen;
++    {
++      base::AutoLock auto_lock(*lock);
++      if (epoch != last_epoch) {
++        seen->clear();
++        last_epoch = epoch;
++      }
++      if (!seen->insert(key).second) {
++        return;
++      }
++    }
++  }
++
++  if (LenskuTraceOutEnabled()) {
++    std::string fields;
++    fields.reserve(256);
++    fields += "\"interface\":\"";
++    fields += LenskuTraceJsonEscape(interface_name, 128);
++    fields += "\",\"member\":\"";
++    fields += LenskuTraceJsonEscape(member_name, 128);
++    fields += "\",\"access\":\"";
++    fields += LenskuTraceJsonEscape(access, 32);
++    fields += "\",\"caller\":\"";
++    fields += LenskuTraceJsonEscape(url, 512);
++    fields += "\",\"line\":";
++    fields += std::to_string(line);
++    fields += ",\"col\":";
++    fields += std::to_string(col);
++    if (!fn.empty()) {
++      fields += ",\"fn\":\"";
++      fields += LenskuTraceJsonEscape(fn, 128);
++      fields += "\"";
++    }
++    LenskuTraceWriteJsonl("env", access, fields, /*include_stack=*/false);
++  } else {
++    LOG(ERROR) << "[lensku-trace-env] " << interface_name << "." << member_name
++               << " " << access << " @ " << url << ":" << line;
++  }
++}
++
++}  // namespace blink

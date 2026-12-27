@@ -1,0 +1,511 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -4001,6 +4001,8 @@
+       // [lensku-lab patch 0007] JSON, Base64/TextEncoder/TextDecoder, and sendBeacon telemetry
+       "lensku-trace-json",
+       "lensku-trace-codec",
++      // [lensku-lab patch 0008] V8 native host property values, absent lookups, and descriptor checks
++      "lensku-trace-env-values",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/v8/src/objects/objects.cc b/v8/src/objects/objects.cc
+--- a/v8/src/objects/objects.cc
++++ b/v8/src/objects/objects.cc
+@@ -111,6 +111,272 @@
+ #include "src/objects/js-segmenter.h"
+ #include "src/objects/js-segments.h"
+ #endif  // V8_INTL_SUPPORT
++
++// [lensku-lab patch 0008] --lensku-trace-env-values[=<substr>]: V8 host property value & absent lookup telemetry
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <mutex>
++#include <string>
++#include <string_view>
++#include <unordered_set>
++#include "include/v8-debug.h"
++#include "include/v8-local-handle.h"
++#include "include/v8-primitive.h"
++
++namespace {
++
++struct LenskuEnvValCfg {
++  pid_t pid = 0;
++  bool enabled = false;
++  std::string filter;
++  std::string ctrl_path;
++  int out_fd = -1;
++  uint64_t ctrl_epoch = 0;
++  int64_t last_ctrl_check_ms = 0;
++  std::mutex mu;
++  std::unordered_set<std::string> seen;
++};
++
++LenskuEnvValCfg& GetLenskuEnvValCfg() {
++  static LenskuEnvValCfg* cfg = new LenskuEnvValCfg();
++  pid_t cur = ::getpid();
++  if (cfg->pid == cur) return *cfg;
++  std::lock_guard<std::mutex> lk(cfg->mu);
++  if (cfg->pid == cur) return *cfg;
++  cfg->pid = cur;
++  cfg->enabled = false;
++  cfg->filter.clear();
++  cfg->ctrl_path.clear();
++  cfg->seen.clear();
++  cfg->ctrl_epoch = 0;
++  if (cfg->out_fd >= 0) {
++    ::close(cfg->out_fd);
++    cfg->out_fd = -1;
++  }
++  int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return *cfg;
++  std::string raw;
++  char buf[4096];
++  ssize_t n;
++  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
++    raw.append(buf, static_cast<size_t>(n));
++  }
++  ::close(fd);
++  constexpr std::string_view kEvPref = "--lensku-trace-env-values=";
++  constexpr std::string_view kOutPref = "--lensku-trace-out=";
++  constexpr std::string_view kCtrlPref = "--lensku-trace-ctrl=";
++  const std::string seps("\0 ", 2);
++  size_t pos = 0;
++  std::string out_path;
++  while (pos < raw.size()) {
++    size_t end = raw.find_first_of(seps, pos);
++    if (end == std::string::npos) end = raw.size();
++    if (end > pos) {
++      std::string arg = raw.substr(pos, end - pos);
++      if (arg == "--lensku-trace-env-values") {
++        cfg->enabled = true;
++      } else if (arg.rfind(kEvPref.data(), 0, kEvPref.size()) == 0) {
++        cfg->enabled = true;
++        cfg->filter = arg.substr(kEvPref.size());
++      } else if (arg.rfind(kOutPref.data(), 0, kOutPref.size()) == 0) {
++        out_path = arg.substr(kOutPref.size());
++      } else if (arg.rfind(kCtrlPref.data(), 0, kCtrlPref.size()) == 0) {
++        cfg->ctrl_path = arg.substr(kCtrlPref.size());
++      }
++    }
++    pos = end + 1;
++  }
++  if (cfg->enabled && !out_path.empty()) {
++    cfg->out_fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++  }
++  return *cfg;
++}
++
++std::string LenskuEvEsc(const std::string& s, size_t max_len) {
++  std::string out;
++  size_t lim = s.size() > max_len ? max_len : s.size();
++  out.reserve(lim + 16);
++  for (size_t i = 0; i < lim; ++i) {
++    unsigned char c = static_cast<unsigned char>(s[i]);
++    if (c == '"') out += "\\\"";
++    else if (c == '\\') out += "\\\\";
++    else if (c == '\n') out += "\\n";
++    else if (c == '\r') out += "\\r";
++    else if (c == '\t') out += "\\t";
++    else if (c < 0x20) {
++      char tmp[8];
++      std::snprintf(tmp, sizeof(tmp), "\\u%04x", static_cast<unsigned>(c));
++      out += tmp;
++    } else {
++      out.push_back(static_cast<char>(c));
++    }
++  }
++  return out;
++}
++
++thread_local bool g_lensku_envval_busy = false;
++
++bool LenskuIsHostReceiverObj(v8::internal::Tagged<v8::internal::Object> obj) {
++  if (!v8::internal::IsJSObject(obj)) return false;
++  auto js_obj = v8::internal::Cast<v8::internal::JSObject>(obj);
++  if (v8::internal::IsJSGlobalProxy(js_obj) ||
++      v8::internal::IsJSGlobalObject(js_obj)) {
++    return true;
++  }
++  return v8::internal::InstanceTypeChecker::IsJSApiWrapperObject(js_obj->map());
++}
++
++std::string LenskuReceiverName(v8::internal::Isolate* isolate,
++                               v8::internal::DirectHandle<v8::internal::Object> recv) {
++  if (v8::internal::IsJSGlobalProxy(*recv) || v8::internal::IsJSGlobalObject(*recv)) {
++    return "Window";
++  }
++  if (v8::internal::IsJSReceiver(*recv)) {
++    auto ctor = v8::internal::JSReceiver::GetConstructorName(
++        isolate, v8::internal::Cast<v8::internal::JSReceiver>(recv));
++    if (!ctor.is_null()) {
++      return ctor->ToStdString();
++    }
++  }
++  return "HostObject";
++}
++
++void LenskuSerializeV8Val(v8::internal::Isolate* isolate,
++                          v8::internal::Tagged<v8::internal::Object> val,
++                          std::string* out_type,
++                          std::string* out_json) {
++  if (v8::internal::IsUndefined(val, isolate)) {
++    *out_type = "undefined";
++    *out_json = "null";
++  } else if (v8::internal::IsNull(val, isolate)) {
++    *out_type = "null";
++    *out_json = "null";
++  } else if (v8::internal::IsBoolean(val, isolate)) {
++    *out_type = "boolean";
++    *out_json = v8::internal::IsTrue(val, isolate) ? "true" : "false";
++  } else if (v8::internal::IsSmi(val)) {
++    *out_type = "number";
++    *out_json = std::to_string(v8::internal::Smi::ToInt(val));
++  } else if (v8::internal::IsHeapNumber(val)) {
++    double d = v8::internal::Cast<v8::internal::HeapNumber>(val)->value();
++    *out_type = "number";
++    if (std::isfinite(d)) {
++      char nb[64];
++      std::snprintf(nb, sizeof(nb), "%.17g", d);
++      *out_json = nb;
++    } else {
++      *out_json = "\"NaN\"";
++    }
++  } else if (v8::internal::IsString(val)) {
++    *out_type = "string";
++    *out_json = "\"" + LenskuEvEsc(v8::internal::Cast<v8::internal::String>(val)->ToStdString(), 512) + "\"";
++  } else if (v8::internal::IsJSArray(val)) {
++    *out_type = "array";
++    auto arr = v8::internal::Cast<v8::internal::JSArray>(val);
++    if (v8::internal::IsSmi(arr->length()) && arr->HasObjectElements()) {
++      int len = v8::internal::Smi::ToInt(arr->length());
++      int lim = len > 16 ? 16 : len;
++      auto elems = v8::internal::Cast<v8::internal::FixedArray>(arr->elements());
++      std::string j = "[";
++      for (int i = 0; i < lim; ++i) {
++        if (i > 0) j += ",";
++        std::string et, ej;
++        LenskuSerializeV8Val(isolate, elems->get(i), &et, &ej);
++        j += ej;
++      }
++      j += "]";
++      *out_json = j;
++    } else {
++      *out_json = "\"[Array]\"";
++    }
++  } else if (v8::internal::IsJSFunction(val)) {
++    *out_type = "function";
++    *out_json = "\"[Function]\"";
++  } else {
++    *out_type = "object";
++    *out_json = "\"[Object]\"";
++  }
++}
++
++void LenskuRecordEnvValue(v8::internal::Isolate* isolate,
++                          const char* ev,
++                          v8::internal::DirectHandle<v8::internal::Object> recv,
++                          v8::internal::DirectHandle<v8::internal::Name> name,
++                          bool exists,
++                          v8::internal::Tagged<v8::internal::Object> val) {
++  auto& cfg = GetLenskuEnvValCfg();
++  if (!cfg.enabled || cfg.out_fd < 0 || g_lensku_envval_busy) return;
++  if (!v8::internal::IsString(*name) || !LenskuIsHostReceiverObj(*recv)) return;
++  g_lensku_envval_busy = true;
++
++  v8::Isolate* ext_iso = reinterpret_cast<v8::Isolate*>(isolate);
++  if (ext_iso && ext_iso->InContext()) {
++    v8::HandleScope hs(ext_iso);
++    v8::Local<v8::StackTrace> st =
++        v8::StackTrace::CurrentStackTrace(ext_iso, 1, v8::StackTrace::kDetailed);
++    if (!st.IsEmpty() && st->GetFrameCount() > 0) {
++      v8::Local<v8::StackFrame> f0 = st->GetFrame(ext_iso, 0);
++      v8::String::Utf8Value su(ext_iso, f0->GetScriptNameOrSourceURL());
++      std::string url = *su ? *su : "";
++      std::string rname = LenskuReceiverName(isolate, recv);
++      std::string pname = v8::internal::Cast<v8::internal::String>(*name)->ToStdString();
++      std::string full = rname + "." + pname;
++      bool match = cfg.filter.empty() ||
++                   url.find(cfg.filter) != std::string::npos ||
++                   full.find(cfg.filter) != std::string::npos;
++      if (match) {
++        int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                            std::chrono::system_clock::now().time_since_epoch())
++                            .count();
++        std::string dedup_key = std::string(ev) + "|" + full;
++        bool should_emit = false;
++        {
++          std::lock_guard<std::mutex> lk(cfg.mu);
++          if (!cfg.ctrl_path.empty() && ts_ms - cfg.last_ctrl_check_ms >= 100) {
++            cfg.last_ctrl_check_ms = ts_ms;
++            struct stat st_buf;
++            if (::stat(cfg.ctrl_path.c_str(), &st_buf) == 0) {
++              uint64_t ep = static_cast<uint64_t>(st_buf.st_mtim.tv_sec) * 1000000000ULL +
++                            static_cast<uint64_t>(st_buf.st_mtim.tv_nsec);
++              if (ep != cfg.ctrl_epoch) {
++                cfg.ctrl_epoch = ep;
++                cfg.seen.clear();
++              }
++            }
++          }
++          if (cfg.seen.size() > 65536) cfg.seen.clear();
++          should_emit = cfg.seen.insert(dedup_key).second;
++        }
++        if (should_emit) {
++          std::string vtype = "absent";
++          std::string vjson = "null";
++          if (exists) {
++            LenskuSerializeV8Val(isolate, val, &vtype, &vjson);
++          }
++          std::string line =
++              "{\"ts\":" + std::to_string(ts_ms) +
++              ",\"pid\":" + std::to_string(static_cast<int64_t>(::getpid())) +
++              ",\"probe\":\"envval\",\"event\":\"" + std::string(ev) +
++              "\",\"receiver\":\"" + LenskuEvEsc(rname, 128) +
++              "\",\"prop\":\"" + LenskuEvEsc(pname, 128) +
++              "\",\"exists\":" + (exists ? "true" : "false") +
++              ",\"val_type\":\"" + vtype +
++              "\",\"val\":" + vjson +
++              ",\"url\":\"" + LenskuEvEsc(url, 512) +
++              "\",\"line\":" + std::to_string(f0->GetLineNumber()) + "}\n";
++          [[maybe_unused]] ssize_t w = ::write(cfg.out_fd, line.data(), line.size());
++        }
++      }
++    }
++  }
++  g_lensku_envval_busy = false;
++}
++
++}  // namespace
+ 
+ namespace v8::internal {
+ 
+@@ -1382,6 +1648,12 @@
+                            name_string));
+         }
+ 
++        // [lensku-lab patch 0008] Record absent host property lookups
++        if (V8_UNLIKELY(GetLenskuEnvValCfg().enabled)) {
++          LenskuRecordEnvValue(it->isolate(), "absent", it->GetReceiver(),
++                               it->GetName(), /*exists=*/false,
++                               *it->isolate()->factory()->undefined_value());
++        }
+         return it->isolate()->factory()->undefined_value();
+     }
+     UNREACHABLE();
+@@ -1601,6 +1873,10 @@
+       RETURN_ON_EXCEPTION(isolate, Accessors::ReplaceAccessorWithDataProperty(
+                                        isolate, args.holder(), name, result));
+     }
++    if (V8_UNLIKELY(GetLenskuEnvValCfg().enabled)) {
++      LenskuRecordEnvValue(isolate, "get", it->GetReceiver(), name,
++                           /*exists=*/true, *reboxed_result);
++    }
+     return reboxed_result;
+   }
+ 
+@@ -1624,13 +1900,29 @@
+   if (IsFunctionTemplateInfo(*getter)) {
+     DirectHandle<JSObject> holder = it->GetHolder<JSObject>();
+     SaveAndSwitchContext save(isolate, holder->GetCreationContext().value());
+-    return Cast<JSAny>(Builtins::InvokeApiFunction(
++    MaybeHandle<JSAny> obs_res = Cast<JSAny>(Builtins::InvokeApiFunction(
+         isolate, false, Cast<FunctionTemplateInfo>(getter), receiver, {},
+         isolate->factory()->undefined_value()));
++    if (V8_UNLIKELY(GetLenskuEnvValCfg().enabled)) {
++      DirectHandle<JSAny> obs_val;
++      if (obs_res.ToHandle(&obs_val)) {
++        LenskuRecordEnvValue(isolate, "get", receiver, it->GetName(),
++                             /*exists=*/true, *obs_val);
++      }
++    }
++    return obs_res;
+   } else if (IsCallable(*getter)) {
+     // TODO(rossberg): nicer would be to cast to some JSCallable here...
+-    return Object::GetPropertyWithDefinedGetter(receiver,
+-                                                Cast<JSReceiver>(getter));
++    MaybeHandle<JSAny> obs_res = Object::GetPropertyWithDefinedGetter(
++        receiver, Cast<JSReceiver>(getter));
++    if (V8_UNLIKELY(GetLenskuEnvValCfg().enabled)) {
++      DirectHandle<JSAny> obs_val;
++      if (obs_res.ToHandle(&obs_val)) {
++        LenskuRecordEnvValue(isolate, "get", receiver, it->GetName(),
++                             /*exists=*/true, *obs_val);
++      }
++    }
++    return obs_res;
+   }
+   // Getter is not a function.
+   return isolate->factory()->undefined_value();
+diff --git a/v8/src/objects/js-objects.cc b/v8/src/objects/js-objects.cc
+--- a/v8/src/objects/js-objects.cc
++++ b/v8/src/objects/js-objects.cc
+@@ -234,6 +234,148 @@
+ 
+ }  // namespace
+ 
++// [lensku-lab patch 0008] --lensku-trace-env-values: observe Object.getOwnPropertyDescriptor
++#include <mutex>
++#include <unordered_set>
++
++namespace {
++
++struct LenskuDescCfg {
++  pid_t pid = 0;
++  bool enabled = false;
++  std::string filter;
++  int out_fd = -1;
++  std::mutex mu;
++  std::unordered_set<std::string> seen;
++};
++
++LenskuDescCfg& GetLenskuDescCfg() {
++  static LenskuDescCfg* cfg = new LenskuDescCfg();
++  pid_t cur = ::getpid();
++  if (cfg->pid == cur) return *cfg;
++  std::lock_guard<std::mutex> lk(cfg->mu);
++  if (cfg->pid == cur) return *cfg;
++  cfg->pid = cur;
++  cfg->enabled = false;
++  cfg->filter.clear();
++  cfg->seen.clear();
++  if (cfg->out_fd >= 0) {
++    ::close(cfg->out_fd);
++    cfg->out_fd = -1;
++  }
++  int fd = ::open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return *cfg;
++  std::string raw;
++  char buf[4096];
++  ssize_t n;
++  while ((n = ::read(fd, buf, sizeof(buf))) > 0) {
++    raw.append(buf, static_cast<size_t>(n));
++  }
++  ::close(fd);
++  constexpr std::string_view kEvPref = "--lensku-trace-env-values=";
++  constexpr std::string_view kOutPref = "--lensku-trace-out=";
++  const std::string seps("\0 ", 2);
++  size_t pos = 0;
++  std::string out_path;
++  while (pos < raw.size()) {
++    size_t end = raw.find_first_of(seps, pos);
++    if (end == std::string::npos) end = raw.size();
++    if (end > pos) {
++      std::string arg = raw.substr(pos, end - pos);
++      if (arg == "--lensku-trace-env-values") {
++        cfg->enabled = true;
++      } else if (arg.rfind(kEvPref.data(), 0, kEvPref.size()) == 0) {
++        cfg->enabled = true;
++        cfg->filter = arg.substr(kEvPref.size());
++      } else if (arg.rfind(kOutPref.data(), 0, kOutPref.size()) == 0) {
++        out_path = arg.substr(kOutPref.size());
++      }
++    }
++    pos = end + 1;
++  }
++  if (cfg->enabled && !out_path.empty()) {
++    cfg->out_fd = ::open(out_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++  }
++  return *cfg;
++}
++
++thread_local bool g_lensku_desc_busy = false;
++
++void LenskuLogDescriptorCheck(v8::internal::Isolate* isolate,
++                              v8::internal::DirectHandle<v8::internal::JSReceiver> obj,
++                              v8::internal::DirectHandle<v8::internal::Object> key,
++                              bool exists,
++                              const v8::internal::PropertyDescriptor* desc) {
++  auto& cfg = GetLenskuDescCfg();
++  if (!cfg.enabled || cfg.out_fd < 0 || g_lensku_desc_busy) return;
++  if (!v8::internal::IsString(*key)) return;
++  g_lensku_desc_busy = true;
++  v8::Isolate* ext_iso = reinterpret_cast<v8::Isolate*>(isolate);
++  if (ext_iso && ext_iso->InContext()) {
++    v8::HandleScope hs(ext_iso);
++    v8::Local<v8::StackTrace> st =
++        v8::StackTrace::CurrentStackTrace(ext_iso, 1, v8::StackTrace::kDetailed);
++    if (!st.IsEmpty() && st->GetFrameCount() > 0) {
++      v8::Local<v8::StackFrame> f0 = st->GetFrame(ext_iso, 0);
++      v8::String::Utf8Value su(ext_iso, f0->GetScriptNameOrSourceURL());
++      std::string url = *su ? *su : "";
++      std::string rname = "Object";
++      if (v8::internal::IsJSGlobalProxy(*obj) || v8::internal::IsJSGlobalObject(*obj)) {
++        rname = "Window";
++      } else {
++        auto ctor = v8::internal::JSReceiver::GetConstructorName(isolate, obj);
++        if (!ctor.is_null()) rname = ctor->ToStdString();
++      }
++      bool is_interesting =
++          rname != "Object" && rname != "Array" && rname != "Function";
++      if (v8::internal::IsJSObject(*obj)) {
++        auto jso = v8::internal::Cast<v8::internal::JSObject>(*obj);
++        if (v8::internal::IsJSGlobalProxy(jso) ||
++            v8::internal::IsJSGlobalObject(jso) ||
++            v8::internal::InstanceTypeChecker::IsJSApiWrapperObject(jso->map())) {
++          is_interesting = true;
++        }
++      }
++      std::string pname = v8::internal::Cast<v8::internal::String>(*key)->ToStdString();
++      std::string full = rname + "." + pname;
++      bool match = is_interesting &&
++                   (cfg.filter.empty() ||
++                    url.find(cfg.filter) != std::string::npos ||
++                    full.find(cfg.filter) != std::string::npos);
++      if (match) {
++        bool emit = false;
++        {
++          std::lock_guard<std::mutex> lk(cfg.mu);
++          if (cfg.seen.size() > 65536) cfg.seen.clear();
++          emit = cfg.seen.insert(full).second;
++        }
++        if (emit) {
++          int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++                              std::chrono::system_clock::now().time_since_epoch())
++                              .count();
++          std::string line =
++              "{\"ts\":" + std::to_string(ts_ms) +
++              ",\"pid\":" + std::to_string(static_cast<int64_t>(::getpid())) +
++              ",\"probe\":\"envval\",\"event\":\"descriptor\",\"receiver\":\"" +
++              LenskuDateEsc(rname, 128) + "\",\"prop\":\"" + LenskuDateEsc(pname, 128) +
++              "\",\"exists\":" + (exists ? "true" : "false") +
++              ",\"configurable\":" + (exists && desc->has_configurable() && desc->configurable() ? "true" : "false") +
++              ",\"enumerable\":" + (exists && desc->has_enumerable() && desc->enumerable() ? "true" : "false") +
++              ",\"has_get\":" + (exists && desc->has_get() ? "true" : "false") +
++              ",\"has_set\":" + (exists && desc->has_set() ? "true" : "false") +
++              ",\"writable\":" + (exists && desc->has_writable() && desc->writable() ? "true" : "false") +
++              ",\"url\":\"" + LenskuDateEsc(url, 512) +
++              "\",\"line\":" + std::to_string(f0->GetLineNumber()) + "}\n";
++          [[maybe_unused]] ssize_t w = ::write(cfg.out_fd, line.data(), line.size());
++        }
++      }
++    }
++  }
++  g_lensku_desc_busy = false;
++}
++
++}  // namespace
++
+ namespace v8::internal {
+ 
+ // static
+@@ -2039,7 +2181,12 @@
+   DCHECK(IsName(*key) || IsNumber(*key));  // |key| is a PropertyKey.
+   PropertyKey lookup_key(isolate, key);
+   LookupIterator it(isolate, object, lookup_key, LookupIterator::OWN);
+-  return GetOwnPropertyDescriptor(&it, desc);
++  Maybe<bool> obs_res = GetOwnPropertyDescriptor(&it, desc);
++  // [lensku-lab patch 0008] Record getOwnPropertyDescriptor checks
++  if (V8_UNLIKELY(GetLenskuDescCfg().enabled) && obs_res.IsJust()) {
++    LenskuLogDescriptorCheck(isolate, object, key, obs_res.FromJust(), desc);
++  }
++  return obs_res;
+ }
+ 
+ namespace {

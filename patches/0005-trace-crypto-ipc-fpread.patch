@@ -1,0 +1,347 @@
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3990,6 +3990,10 @@
+       "lensku-trace-storage",
+       // [lensku-lab patch 0004] Script, eval/Function, and Wasm artifact capture
+       "lensku-trace-script",
++      // [lensku-lab patch 0005] SubtleCrypto, postMessage IPC, and Canvas/WebGL readback telemetry
++      "lensku-trace-crypto",
++      "lensku-trace-ipc",
++      "lensku-trace-readback",
+   };
+   renderer_cmd->CopySwitchesFrom(browser_cmd, kSwitchNames);
+ 
+diff --git a/third_party/blink/renderer/core/frame/dom_window.cc b/third_party/blink/renderer/core/frame/dom_window.cc
+--- a/third_party/blink/renderer/core/frame/dom_window.cc
++++ b/third_party/blink/renderer/core/frame/dom_window.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/dom_window.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -454,6 +456,31 @@
+   if (exception_state.HadException())
+     return;
+   DCHECK(serialized_message);
++  // [lensku-lab patch 0005] --lensku-trace-ipc: observe window.postMessage
++  if (LenskuTraceIpcEnabled()) [[unlikely]] {
++    const std::string obs_origin =
++        options && options->hasTargetOrigin() ? options->targetOrigin().Utf8()
++                                              : "*";
++    const std::string obs_msg =
++        LenskuTraceV8ValuePreview(isolate, message.V8Value(), 512);
++    if (LenskuTraceIpcMatch("window.postMessage") ||
++        LenskuTraceIpcMatch(obs_origin) || LenskuTraceIpcMatch(obs_msg)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"targetOrigin\":\"" + LenskuTraceJsonEscape(obs_origin, 256) +
++            "\",\"message\":\"" + LenskuTraceJsonEscape(obs_msg, 512) + "\"";
++        LenskuTraceWriteJsonl("ipc", "window.postMessage", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-ipc] window.postMessage ===\ntarget: "
++                   << obs_origin << "\nmessage: " << obs_msg
++                   << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-ipc] end ===";
++      }
++    }
++  }
+   DoPostMessage(std::move(serialized_message), transferables.message_ports,
+                 options, incumbent_window, exception_state);
+ }
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -26,6 +26,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <math.h>
+ 
+@@ -1382,6 +1384,27 @@
+     if (v8_value->IsNumber())
+       quality = v8_value.As<v8::Number>()->Value();
+   }
++  // [lensku-lab patch 0005] --lensku-trace-readback: observe canvas.toDataURL
++  if (LenskuTraceReadbackEnabled()) [[unlikely]] {
++    const std::string obs_mime = mime_type.IsNull() ? "" : mime_type.Utf8();
++    if (LenskuTraceReadbackMatch("canvas.toDataURL") ||
++        LenskuTraceReadbackMatch(obs_mime)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"width\":" + std::to_string(width()) +
++            ",\"height\":" + std::to_string(height()) +
++            ",\"mime\":\"" + LenskuTraceJsonEscape(obs_mime, 64) + "\"";
++        LenskuTraceWriteJsonl("readback", "canvas.toDataURL", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-readback] canvas.toDataURL ("
++                   << width() << "x" << height() << ") ===\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-readback] end ===";
++      }
++    }
++  }
+   return ToDataURLInternal(mime_type, quality, kBackBuffer);
+ }
+ 
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker.cc b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+--- a/third_party/blink/renderer/core/workers/dedicated_worker.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/workers/dedicated_worker.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <optional>
+ #include <utility>
+@@ -178,6 +180,26 @@
+   if (exception_state.HadException()) {
+     return;
+   }
++  // [lensku-lab patch 0005] --lensku-trace-ipc: observe worker.postMessage
++  if (LenskuTraceIpcEnabled()) [[unlikely]] {
++    const std::string obs_msg = LenskuTraceV8ValuePreview(
++        script_state->GetIsolate(), message.V8Value(), 512);
++    if (LenskuTraceIpcMatch("worker.postMessage") ||
++        LenskuTraceIpcMatch(obs_msg)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"message\":\"" + LenskuTraceJsonEscape(obs_msg, 512) + "\"";
++        LenskuTraceWriteJsonl("ipc", "worker.postMessage", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-ipc] worker.postMessage ===\nmessage: "
++                   << obs_msg << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-ipc] end ===";
++      }
++    }
++  }
+   DCHECK(serialized_message);
+   transferable_message.message = serialized_message;
+   transferable_message.sender_origin =
+diff --git a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+--- a/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
++++ b/third_party/blink/renderer/core/workers/dedicated_worker_global_scope.cc
+@@ -29,6 +29,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/workers/dedicated_worker_global_scope.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <memory>
+ 
+@@ -431,6 +433,26 @@
+   if (exception_state.HadException()) {
+     return;
+   }
++  // [lensku-lab patch 0005] --lensku-trace-ipc: observe workerSelf.postMessage
++  if (LenskuTraceIpcEnabled()) [[unlikely]] {
++    const std::string obs_msg = LenskuTraceV8ValuePreview(
++        script_state->GetIsolate(), message.V8Value(), 512);
++    if (LenskuTraceIpcMatch("workerSelf.postMessage") ||
++        LenskuTraceIpcMatch(obs_msg)) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"message\":\"" + LenskuTraceJsonEscape(obs_msg, 512) + "\"";
++        LenskuTraceWriteJsonl("ipc", "workerSelf.postMessage", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-ipc] workerSelf.postMessage ===\nmessage: "
++                   << obs_msg << "\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-ipc] end ===";
++      }
++    }
++  }
+   DCHECK(serialized_message);
+   BlinkTransferableMessage transferable_message;
+   transferable_message.message = serialized_message;
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -378,6 +380,24 @@
+     int sh,
+     ImageDataSettings* image_data_settings,
+     ExceptionState& exception_state) {
++  // [lensku-lab patch 0005] --lensku-trace-readback: observe canvas.getImageData
++  if (LenskuTraceReadbackEnabled()) [[unlikely]] {
++    if (LenskuTraceReadbackMatch("canvas.getImageData")) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"sx\":" + std::to_string(sx) + ",\"sy\":" + std::to_string(sy) +
++            ",\"sw\":" + std::to_string(sw) + ",\"sh\":" + std::to_string(sh);
++        LenskuTraceWriteJsonl("readback", "canvas.getImageData", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-readback] canvas.getImageData ("
++                   << sw << "x" << sh << ") ===\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-readback] end ===";
++      }
++    }
++  }
+   if (!base::CheckMul(sw, sh).IsValid<int>()) {
+     exception_state.ThrowRangeError("Out of memory at ImageData creation");
+     return nullptr;
+diff --git a/third_party/blink/renderer/modules/crypto/subtle_crypto.cc b/third_party/blink/renderer/modules/crypto/subtle_crypto.cc
+--- a/third_party/blink/renderer/modules/crypto/subtle_crypto.cc
++++ b/third_party/blink/renderer/modules/crypto/subtle_crypto.cc
+@@ -29,6 +29,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/crypto/subtle_crypto.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include "base/check_deref.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -57,6 +59,43 @@
+ #include "third_party/blink/renderer/platform/json/json_values.h"
+ 
+ namespace blink {
++
++// [lensku-lab patch 0005] --lensku-trace-crypto: observe SubtleCrypto operations
++namespace {
++void LenskuTraceSubtleCrypto(const char* op,
++                             const WebCryptoAlgorithm& alg,
++                             const std::vector<uint8_t>& data,
++                             const std::string& extra_fields = std::string()) {
++  if (!LenskuTraceCryptoEnabled()) [[likely]] {
++    return;
++  }
++  const WebCryptoAlgorithmInfo* info =
++      WebCryptoAlgorithm::LookupAlgorithmInfo(alg.Id());
++  const std::string alg_name = info && info->name ? info->name : "unknown";
++  const std::string hex = LenskuTraceBytesHexPreview(data, 64);
++  if (!LenskuTraceCryptoMatch(op) && !LenskuTraceCryptoMatch(alg_name) &&
++      !LenskuTraceCryptoMatch(hex)) {
++    return;
++  }
++  if (LenskuTraceOutEnabled()) {
++    std::string fields =
++        "\"algorithm\":\"" + LenskuTraceJsonEscape(alg_name, 64) +
++        "\",\"bytes\":" + std::to_string(data.size()) +
++        ",\"hex\":\"" + hex + "\"";
++    if (!extra_fields.empty()) {
++      fields += "," + extra_fields;
++    }
++    LenskuTraceWriteJsonl("crypto", op, fields, /*include_stack=*/true, 16);
++  } else {
++    auto frames = LenskuTraceCaptureStack(16);
++    LOG(ERROR) << "\n=== [lensku-trace-crypto] " << op << " (" << alg_name
++               << ", " << data.size() << "B) ===\nhex: " << hex
++               << "\nJS stack:\n"
++               << LenskuTraceStackToText(frames)
++               << "=== [lensku-trace-crypto] end ===";
++  }
++}
++}  // namespace
+ 
+ namespace {
+ 
+@@ -251,6 +290,7 @@
+                           exception_state)) {
+     return EmptyPromise();
+   }
++  LenskuTraceSubtleCrypto("encrypt", normalized_algorithm, data);
+ 
+   auto* resolver =
+       MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
+@@ -299,6 +339,7 @@
+                           exception_state)) {
+     return EmptyPromise();
+   }
++  LenskuTraceSubtleCrypto("decrypt", normalized_algorithm, data);
+ 
+   auto* resolver =
+       MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
+@@ -347,6 +388,7 @@
+                           exception_state)) {
+     return EmptyPromise();
+   }
++  LenskuTraceSubtleCrypto("sign", normalized_algorithm, data);
+ 
+   auto* resolver =
+       MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
+@@ -447,6 +489,7 @@
+                           exception_state)) {
+     return EmptyPromise();
+   }
++  LenskuTraceSubtleCrypto("digest", normalized_algorithm, data);
+ 
+   auto* resolver =
+       MakeGarbageCollected<ScriptPromiseResolver<IDLAny>>(script_state);
+@@ -592,6 +635,7 @@
+                           exception_state)) {
+     return EmptyPromise();
+   }
++  LenskuTraceSubtleCrypto("importKey", normalized_algorithm, key_data, std::string("\"format\":\"") + LenskuTraceJsonEscape(raw_format.Utf8(), 32) + "\"");
+ 
+   auto* resolver =
+       MakeGarbageCollected<ScriptPromiseResolver<CryptoKey>>(script_state);
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -24,6 +24,8 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
++#include "base/logging.h"
++#include "third_party/blink/renderer/platform/bindings/lensku_trace_common.h"
+ 
+ #include <memory>
+ #include <utility>
+@@ -5192,6 +5194,25 @@
+                                                  int64_t offset) {
+   if (isContextLost())
+     return;
++  // [lensku-lab patch 0005] --lensku-trace-readback: observe webgl.readPixels
++  if (LenskuTraceReadbackEnabled()) [[unlikely]] {
++    if (LenskuTraceReadbackMatch("webgl.readPixels")) {
++      if (LenskuTraceOutEnabled()) {
++        std::string fields =
++            "\"x\":" + std::to_string(x) + ",\"y\":" + std::to_string(y) +
++            ",\"width\":" + std::to_string(width) +
++            ",\"height\":" + std::to_string(height);
++        LenskuTraceWriteJsonl("readback", "webgl.readPixels", fields,
++                              /*include_stack=*/true, 16);
++      } else {
++        auto frames = LenskuTraceCaptureStack(16);
++        LOG(ERROR) << "\n=== [lensku-trace-readback] webgl.readPixels ("
++                   << width << "x" << height << ") ===\nJS stack:\n"
++                   << LenskuTraceStackToText(frames)
++                   << "=== [lensku-trace-readback] end ===";
++      }
++    }
++  }
+   // Due to WebGL's same-origin restrictions, it is not possible to
+   // taint the origin using the WebGL API.
+   DCHECK(Host()->OriginClean());
