@@ -8,7 +8,7 @@
 
 **基于 Chromium 149 源码的浏览器运行时观测、Web API 遥测与确定性重放套件（Apache-2.0 开源）**
 
-[English](README.md) · [项目官网](https://lensku.com/lab/) · [开源许可](LICENSE) · 联系与支持：`hi@milesqi.com`
+[English](README.md) · [深度文档](docs/README.md) · [AI `.txt`](https://lensku.com/llms/lab.txt) · [项目官网](https://lensku.com/lab/) · [开源许可](LICENSE) · 联系与支持：`hi@milesqi.com`
 
 > **开源许可 — Apache License 2.0**  
 > Lensku Lab 原创脚本、Python CLI、载荷解码器、差分工具、本地验证套件与文档均采用 **Apache License 2.0**（[LICENSE](LICENSE) · [NOTICE](NOTICE)）开源，个人与商业用途均可免费使用、修改与分发。`Lensku` 名称与图标商标权归 Miles Qi / Lensku 保留（Apache-2.0 第 6 条）。  
@@ -30,7 +30,7 @@
 汇报结果后，等待我发给你需要解码的载荷或需要分析的 JSONL 日志。
 ```
 
-> 仓库内置 AI 规范：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)
+> 仓库内置 AI 规范：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`docs/ai-reference.md`](docs/ai-reference.md)（[在线纯文本](https://lensku.com/llms/lab.txt)） · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md) · 深度文档：[`docs/README.md`](docs/README.md)
 
 <details>
 <summary><strong>手工命令行快速上手（30 秒免编译体验）</strong></summary>

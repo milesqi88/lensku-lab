@@ -8,7 +8,7 @@
 
 **Open-Source (Apache-2.0) Chromium 149 Runtime Observability, Web API Telemetry & Deterministic Replay Suite**
 
-[简体中文](README.zh-CN.md) · [Homepage](https://lensku.com/lab/) · [License](LICENSE) · Contact: `hi@milesqi.com`
+[简体中文](README.zh-CN.md) · [Docs](docs/README.md) · [AI `.txt`](https://lensku.com/llms/lab.txt) · [Homepage](https://lensku.com/lab/) · [License](LICENSE) · Contact: `hi@milesqi.com`
 
 > **Open Source — Apache License 2.0**  
 > Lensku Lab's original scripts, Python CLI, payload decoder, diffing tools, local verification suite, and documentation are licensed under the **Apache License 2.0** ([LICENSE](LICENSE) · [NOTICE](NOTICE)) — free for personal and commercial use, modification, and distribution. The `Lensku` name and logo remain trademarks of Miles Qi / Lensku (Apache-2.0 Section 6).  
@@ -30,7 +30,7 @@ Then run the zero-compile verification (Python stdlib only, no Chromium build ne
 Summarize the results and wait for my payload or JSONL trace to analyze.
 ```
 
-> Built-in agent files: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)
+> Built-in agent files: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`docs/ai-reference.md`](docs/ai-reference.md) ([online `.txt`](https://lensku.com/llms/lab.txt)) · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md) · Deep docs: [`docs/README.md`](docs/README.md)
 
 <details>
 <summary><strong>Manual Quick Start (30-Second Zero-Compile CLI)</strong></summary>
