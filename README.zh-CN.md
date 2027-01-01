@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://lensku.com/lab/">
+    <img src="https://raw.githubusercontent.com/milesqi88/lensku/main/brand/banners/social-preview-lab-1280x640.png" alt="Lensku Lab" width="100%" />
+  </a>
+</p>
+
 # Lensku Lab（第一波 / Wave 1）
 
 **基于 Chromium 149 源码的浏览器运行时观测、Web API 遥测与确定性重放套件（Apache-2.0 开源）**

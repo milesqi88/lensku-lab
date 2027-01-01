@@ -1,3 +1,9 @@
+<p align="center">
+  <a href="https://lensku.com/lab/">
+    <img src="https://raw.githubusercontent.com/milesqi88/lensku/main/brand/banners/social-preview-lab-1280x640.png" alt="Lensku Lab" width="100%" />
+  </a>
+</p>
+
 # Lensku Lab (Wave 1)
 
 **Open-Source (Apache-2.0) Chromium 149 Runtime Observability, Web API Telemetry & Deterministic Replay Suite**
