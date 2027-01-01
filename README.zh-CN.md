@@ -17,6 +17,35 @@
 
 ---
 
+## 30 秒免编译体验（全平台可用 · 零第三方依赖）
+
+无需先下载或编译 Chromium，克隆仓库即可用纯 **Python >= 3.11 标准库**立刻体验无 Schema 载荷解码、两次 JSONL 差分和环境快照对比（**零 `pip install`**）：
+
+```bash
+git clone https://github.com/milesqi88/lensku-lab.git
+cd lensku-lab
+
+# 1. 自动识别并递归解码 Protobuf / gRPC / MsgPack / CBOR / JWT / gzip
+python3 lensku_lab.py decode 082a12066c656e736b75 --encoding hex
+
+# 2. 对比两份内置合成 JSONL 追踪日志（支持 Markdown 与 --json）
+python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sample-trace/run-b.jsonl
+
+# 3. 运行内置零外网单元测试与 CLI 回归验证
+python3 tools/test_wave1_tools.py
+```
+
+> 需要引擎级实时浏览器插桩（`--lensku-trace-*`）？请直接跳至下方 [源码编译与实机验证](#快速开始)。
+
+## 配合 AI Agent 使用（Claude Code / Codex / Cursor / Antigravity）
+
+仓库内置 [`AGENTS.md`](AGENTS.md)、[`llms.txt`](llms.txt) 与开箱即用的 Agent Skill（[`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)），核心分析子命令均支持 `--json` 结构化输出与 `decode -` 标准输入管道。
+
+> **直接发给你的 AI 编程助手：**  
+> *"阅读 `lensku-lab` 根目录的 `AGENTS.md`，用 `python3 lensku_lab.py decode -` 帮我解析这段 hex/base64 载荷，并用 `diff --files ... --json` 对比两份 JSONL 日志里发生变化的请求头和缺失宿主属性。"*
+
+---
+
 ## 项目简介
 
 Lensku Lab 在 Blink 与 V8 引擎层提供按需开启的运行时观测与确定性重放能力，并配套 **100% Python 标准库（零第三方必选依赖）** 的独立 CLI（`lensku_lab.py`）、无 Schema 载荷解码器（`src/payload_decoder.py`）和双会话 JSONL 差分工具（`src/session_diff.py`）。

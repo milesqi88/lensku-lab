@@ -17,6 +17,35 @@
 
 ---
 
+## 30-Second Zero-Compile Try (Any OS — Zero Dependencies)
+
+You do **not** need to build Chromium to try Lensku Lab's pure-Python stdlib decoder, JSONL differ, and environment bundle tools (**Python >= 3.11, zero `pip install`**):
+
+```bash
+git clone https://github.com/milesqi88/lensku-lab.git
+cd lensku-lab
+
+# 1. Schema-less decode of raw Protobuf / gRPC / MsgPack / CBOR / JWT / gzip
+python3 lensku_lab.py decode 082a12066c656e736b75 --encoding hex
+
+# 2. Diff two synthetic JSONL trace sessions (Markdown or --json)
+python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sample-trace/run-b.jsonl
+
+# 3. Run the built-in zero-network unit & CLI test suite
+python3 tools/test_wave1_tools.py
+```
+
+> Want engine-level live browser tracing (`--lensku-trace-*`)? Jump to [Building the Instrumented Chromium 149 Engine](#quick-start) below.
+
+## Use with AI Agents (Claude Code / Codex / Cursor / Antigravity)
+
+Lensku Lab ships [`AGENTS.md`](AGENTS.md), [`llms.txt`](llms.txt), and a ready-to-use Agent Skill ([`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)). Every diagnostic command supports structured JSON output (`--json`) or stdin piping (`decode -`).
+
+> **Copy-paste starter prompt for your coding agent:**  
+> *"Read `AGENTS.md` in `lensku-lab`. Decode this base64/hex payload with `python3 lensku_lab.py decode -`, and diff `run-a.jsonl` vs `run-b.jsonl` with `--json` to summarize every changed request header and missing host property."*
+
+---
+
 ## Overview
 
 Lensku Lab adds opt-in, engine-level observability and deterministic replay directly inside Blink and V8, paired with a **zero-dependency Python standard library** CLI (`lensku_lab.py`), schema-less payload decoder (`src/payload_decoder.py`), and two-session JSONL diff tool (`src/session_diff.py`).

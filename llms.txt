@@ -1,0 +1,19 @@
+# Lensku Lab
+
+> Apache-2.0 open-source Chromium 149 runtime observability & deterministic replay patch set + zero-dependency Python CLI, schema-less payload decoder, and JSONL session diff toolkit.
+
+- Website: https://lensku.com/lab/
+- Repository: https://github.com/milesqi88/lensku-lab
+- License: Apache-2.0 (Chromium patches: BSD-2/BSD-3)
+
+## Zero-Compile Quick Start (Any OS, Python >= 3.11 stdlib)
+- `python3 lensku_lab.py decode <data|-> [--encoding auto|hex|base64]` — Decode Protobuf, gRPC, MsgPack, CBOR, JWT, JSON, gzip/zlib
+- `python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sample-trace/run-b.jsonl --json` — Diff two JSONL traces
+- `python3 lensku_lab.py export-env-bundle --file <trace.jsonl> --out <bundle.json>` — Extract host values & absent property lookups
+- `python3 tools/test_wave1_tools.py` — Run offline unit & CLI verification
+
+## Key Files
+- `AGENTS.md` — Full AI agent operating instructions
+- `skills/lensku-lab/SKILL.md` — Ready-to-install Agent Skill
+- `examples/sample-trace/` — Zero-compile synthetic traces
+- `patches/` — 8 pure-BSD Chromium 149 observability patches
