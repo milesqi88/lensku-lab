@@ -17,9 +17,23 @@
 
 ---
 
-## 30-Second Zero-Compile Try (Any OS — Zero Dependencies)
+## Start with Your AI Agent (Recommended — 1-Click Copy)
 
-You do **not** need to build Chromium to try Lensku Lab's pure-Python stdlib decoder, JSONL differ, and environment bundle tools (**Python >= 3.11, zero `pip install`**):
+The fastest way to use **Lensku Lab** is through your AI coding agent (**Claude Code, Codex, Cursor, or Antigravity**). Click the **Copy** icon in the top-right corner of the box below and paste it directly into your agent — zero Chromium build needed to start decoding payloads and diffing JSONL traces:
+
+```text
+Clone https://github.com/milesqi88/lensku-lab.git into ./lensku-lab and read its AGENTS.md and skills/lensku-lab/SKILL.md.
+Then run the zero-compile verification (Python stdlib only, no Chromium build needed):
+1. Decode the sample Protobuf hex: `python3 lensku_lab.py decode 082a12066c656e736b75 --encoding hex`
+2. Diff the built-in sample traces: `python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sample-trace/run-b.jsonl --json`
+3. Run `python3 tools/test_wave1_tools.py` to confirm everything passes.
+Summarize the results and wait for my payload or JSONL trace to analyze.
+```
+
+> Built-in agent files: [`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)
+
+<details>
+<summary><strong>Manual Quick Start (30-Second Zero-Compile CLI)</strong></summary>
 
 ```bash
 git clone https://github.com/milesqi88/lensku-lab.git
@@ -35,14 +49,9 @@ python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sa
 python3 tools/test_wave1_tools.py
 ```
 
-> Want engine-level live browser tracing (`--lensku-trace-*`)? Jump to [Building the Instrumented Chromium 149 Engine](#quick-start) below.
+> Want engine-level live browser tracing (`--lensku-trace-*`)? Jump to [Quick Start](#quick-start) below.
 
-## Use with AI Agents (Claude Code / Codex / Cursor / Antigravity)
-
-Lensku Lab ships [`AGENTS.md`](AGENTS.md), [`llms.txt`](llms.txt), and a ready-to-use Agent Skill ([`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)). Every diagnostic command supports structured JSON output (`--json`) or stdin piping (`decode -`).
-
-> **Copy-paste starter prompt for your coding agent:**  
-> *"Read `AGENTS.md` in `lensku-lab`. Decode this base64/hex payload with `python3 lensku_lab.py decode -`, and diff `run-a.jsonl` vs `run-b.jsonl` with `--json` to summarize every changed request header and missing host property."*
+</details>
 
 ---
 

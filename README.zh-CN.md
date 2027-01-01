@@ -17,9 +17,23 @@
 
 ---
 
-## 30 秒免编译体验（全平台可用 · 零第三方依赖）
+## 用 AI Agent 一键上手（推荐 · 点击右上角复制）
 
-无需先下载或编译 Chromium，克隆仓库即可用纯 **Python >= 3.11 标准库**立刻体验无 Schema 载荷解码、两次 JSONL 差分和环境快照对比（**零 `pip install`**）：
+使用 **Lensku Lab** 最快的方式是直接交给你的 AI 编程助手（**Claude Code / Codex / Cursor / Antigravity**）。点击下面代码块右上角的**「复制」按钮**，粘贴发给 Agent，无需编译 47 GB Chromium 源码即可立刻开始解码载荷与差分 JSONL 日志：
+
+```text
+请先执行 `git clone https://github.com/milesqi88/lensku-lab.git ./lensku-lab`，然后阅读仓库内的 AGENTS.md 和 skills/lensku-lab/SKILL.md。
+接着帮我完成免编译快速验证（纯 Python 标准库，无需编译浏览器）：
+1. 解码示例 Protobuf 载荷：`python3 lensku_lab.py decode 082a12066c656e736b75 --encoding hex`
+2. 对比内置合成追踪日志：`python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sample-trace/run-b.jsonl --json`
+3. 运行 `python3 tools/test_wave1_tools.py` 确认全部通过。
+汇报结果后，等待我发给你需要解码的载荷或需要分析的 JSONL 日志。
+```
+
+> 仓库内置 AI 规范：[`AGENTS.md`](AGENTS.md) · [`llms.txt`](llms.txt) · [`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)
+
+<details>
+<summary><strong>手工命令行快速上手（30 秒免编译体验）</strong></summary>
 
 ```bash
 git clone https://github.com/milesqi88/lensku-lab.git
@@ -35,14 +49,9 @@ python3 lensku_lab.py diff --files examples/sample-trace/run-a.jsonl examples/sa
 python3 tools/test_wave1_tools.py
 ```
 
-> 需要引擎级实时浏览器插桩（`--lensku-trace-*`）？请直接跳至下方 [源码编译与实机验证](#快速开始)。
+> 需要引擎级实时浏览器插桩（`--lensku-trace-*`）？请直接跳至下方 [快速开始](#快速开始)。
 
-## 配合 AI Agent 使用（Claude Code / Codex / Cursor / Antigravity）
-
-仓库内置 [`AGENTS.md`](AGENTS.md)、[`llms.txt`](llms.txt) 与开箱即用的 Agent Skill（[`skills/lensku-lab/SKILL.md`](skills/lensku-lab/SKILL.md)），核心分析子命令均支持 `--json` 结构化输出与 `decode -` 标准输入管道。
-
-> **直接发给你的 AI 编程助手：**  
-> *"阅读 `lensku-lab` 根目录的 `AGENTS.md`，用 `python3 lensku_lab.py decode -` 帮我解析这段 hex/base64 载荷，并用 `diff --files ... --json` 对比两份 JSONL 日志里发生变化的请求头和缺失宿主属性。"*
+</details>
 
 ---
 
