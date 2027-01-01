@@ -4,7 +4,7 @@ Thank you for your interest in **Lensku Lab** (`https://lensku.com/lab/`).
 
 ## Licensing Notice
 
-Lensku Lab is **Source Available** under the [Lensku Personal Use License 1.0](LICENSE) (not an OSI Open Source license). Upstream Chromium/Blink/V8 patches under `patches/` remain governed by their respective upstream BSD-2-Clause / BSD-3-Clause licenses (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+Lensku Lab is open-source software licensed under the [Apache License 2.0](LICENSE) ([NOTICE](NOTICE)). Upstream Chromium/Blink/V8 patches under `patches/` remain governed by their respective upstream BSD-2-Clause / BSD-3-Clause licenses (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
 By submitting a pull request, you confirm that:
 1. Your contribution is your original work and you have the right to submit it;

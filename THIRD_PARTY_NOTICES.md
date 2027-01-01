@@ -1,6 +1,6 @@
 # Third-Party Notices & Upstream License Matrix
 
-Lensku Lab (`https://lensku.com/lab/`) is distributed as **Source Available** under the **Lensku Personal Use License 1.0** (see `LICENSE`). That license applies **only** to original Lensku-authored scripts, Python modules, tooling, and documentation.
+Lensku Lab (`https://lensku.com/lab/`) is open-source software licensed under the **Apache License 2.0** (see `LICENSE` and `NOTICE`). That license applies to original Lensku-authored scripts, Python modules, tooling, and documentation.
 
 All upstream Chromium, Blink, and V8 modifications in `patches/` remain governed strictly by their respective original open-source licenses as detailed below.
 

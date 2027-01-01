@@ -1,7 +1,7 @@
 [project]
 name = "lensku-lab"
 version = "0.1.0"
-description = "Lensku Lab (Wave 1) — Source-available Chromium 149 runtime observability, Web API telemetry, and deterministic replay suite"
+description = "Lensku Lab (Wave 1) — Open-source (Apache-2.0) Chromium 149 runtime observability, Web API telemetry, and deterministic replay suite"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
