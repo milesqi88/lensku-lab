@@ -1,0 +1,7 @@
+{"probe": "entropy", "event": "Date.now", "value": 1700000000000}
+{"probe": "env", "interface": "Navigator", "member": "userAgent", "access": "get", "caller": "http://127.0.0.1:8000/app.js", "line": 42}
+{"probe": "envval", "event": "get", "receiver": "Navigator", "prop": "userAgent", "val": "Mozilla/5.0 (X11; Linux x86_64) Chrome/149.0.0.0"}
+{"probe": "envval", "event": "get", "receiver": "Navigator", "prop": "hardwareConcurrency", "val": 8}
+{"probe": "codec", "event": "TextEncoder.encode", "text": "ts=1700000000000&nonce=c3d4", "caller": "http://127.0.0.1:8000/app.js", "line": 88}
+{"probe": "crypto", "event": "SubtleCrypto.digest", "algorithm": "SHA-256", "bytes": 27, "hex_preview": "74733d31373030303030303030303030"}
+{"probe": "net", "event": "fetch", "method": "POST", "url": "http://127.0.0.1:8000/api/submit", "headers": {"content-type": "application/json", "x-sig-v": "2"}, "body": "{\"token\":\"demo_run_b\"}"}

@@ -9,3 +9,6 @@ build/
 *.ctrl
 *.log
 .lensku-lab/
+
+# Keep built-in zero-compile sample traces
+!examples/sample-trace/*.jsonl
